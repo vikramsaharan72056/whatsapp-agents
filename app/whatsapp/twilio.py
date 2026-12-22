@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, quote
 
 import httpx
 
-from app.common.errors import PermanentError, TransientError, classify_http_status
+from app.common.errors import PermanentError, classify_http_status, transport_error
 from app.common.logging import log_event
 from app.whatsapp.client import retry_transient
 from app.whatsapp.payload import IncomingMessage
@@ -214,17 +214,22 @@ class TwilioWhatsAppClient:
 
     @retry_transient
     def _send(self, form: dict[str, str]) -> str:
-        response = self._request("POST", f"{self._account}/Messages.json", data=form)
+        # Not idempotent: see MetaWhatsAppClient._send_message.
+        response = self._request(
+            "POST", f"{self._account}/Messages.json", idempotent=False, data=form
+        )
         sid = response.json().get("sid")
         if not sid:
             raise PermanentError(SERVICE, "send returned no message sid")
         return str(sid)
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    def _request(
+        self, method: str, url: str, *, idempotent: bool = True, **kwargs: Any
+    ) -> httpx.Response:
         try:
             response = self._http.request(method, url, **kwargs)
         except httpx.TransportError as exc:
-            raise TransientError(SERVICE, f"network error: {type(exc).__name__}") from exc
+            raise transport_error(SERVICE, exc, idempotent=idempotent) from exc
         if response.is_success:
             return response
         # Twilio's error body can repeat the numbers; keep only its error code.

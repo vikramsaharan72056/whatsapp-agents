@@ -29,9 +29,9 @@ voice notes, Cloud Run.
 | CI/CD pipeline (GitHub Actions) | [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | Container image | [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
 | Database migrations | [migrations/](migrations/) |
-| Tests (76) | [tests/](tests/) |
+| Tests (119) | [tests/](tests/), Terraform tests in [infra/tests/](infra/tests/) |
 | LLM evaluation against the real model | [scripts/eval_agent.py](scripts/eval_agent.py) |
-| WhatsApp simulator, demo reset, lab-result review, Meta setup check | [scripts/](scripts/) |
+| WhatsApp simulator, demo reset, lab-result review, Meta setup check, recovery sweep, prescription hash | [scripts/](scripts/) |
 
 ## Architecture
 
@@ -70,13 +70,25 @@ WhatsApp Cloud API
    retries anything slower or non-2xx.
 2. **Inbox** ([app/inbox/service.py](app/inbox/service.py)). `wamid` is
    unique, so a redelivered webhook is a no-op. Messages from one sender are
-   processed one at a time, in order. Slow work (media download, transcription)
-   runs outside the database transaction. The decision and the outgoing
-   message rows are then saved in **one** transaction. A retry after a crash
-   resumes at the first unfinished step: it never creates a second quote or
-   sends a second prescription.
-3. **Outbox.** Each reply has a unique idempotency key and is sent at most
-   once. Failures are recorded on the row with their error type.
+   processed one at a time, in order, across instances (a Postgres advisory
+   lock per sender). Slow work (media download, transcription) runs outside
+   the database transaction. The decision and the outgoing message rows are
+   then saved in **one** transaction.
+3. **Outbox.** Each reply has a unique idempotency key. A worker claims a row
+   with a conditional `UPDATE` (`pending → sending`) before calling WhatsApp,
+   so two workers never send the same row. A failure where WhatsApp certainly
+   did not get the message (no connection, an error response) is `failed` and
+   may be retried. A timeout after the request left, or a crash mid-send, is
+   `unknown` and is **never resent automatically**: WhatsApp has no
+   idempotency key, so resending could deliver twice. Replies are therefore
+   sent **at most once**; `unknown` rows are flagged for a person.
+4. **Recovery.** Since a redelivered webhook is a no-op, nothing else would
+   pick up a message whose instance died mid-way. Every instance runs a sweep
+   each minute ([`Inbox.recover`](app/inbox/service.py)): a message stuck for
+   15 minutes is processed again from its first unfinished step (it never
+   creates a second quote or reservation), a send stuck in `sending` becomes
+   `unknown`, and sends that failed with a retryable error are retried (3
+   attempts). After 3 attempts a message gets the apology reply.
 
 ### Exercise 1: what the LLM does and does not do
 
@@ -90,26 +102,44 @@ right answer:
 * **Confirm and cancel** ("I confirm quote 2", "Cancel", French included, and
   voice transcripts such as "quote two") are matched by fixed rules
   ([app/piolet/intents.py](app/piolet/intents.py)). Placing or dropping an
-  order is never left to a model's interpretation.
+  order is never left to a model's interpretation. A plain "yes", "ok",
+  "oui d'accord" or 👍 confirms too, but only when the last message the
+  customer received was the quote asking to confirm; after a question such as
+  "large-format or compact?", "yes" is just an answer. A negation stops a
+  command only when it governs it: "don't confirm" does nothing, "No, cancel
+  it, I don't need it" cancels.
+* **The model cannot claim an order changed.** A plain answer saying an order
+  was confirmed, reserved or cancelled is never sent; the customer gets, from
+  code, the real state and how to confirm.
 * **Stock** is reserved atomically on confirmation: a conditional
   `UPDATE … WHERE stock >= n` per line inside a savepoint, all or nothing. One
   reservation per quote is enforced by a unique key.
 * **Quote versions.** A new request supersedes the open quote ("Quote 2 •
   Replaces quote 1"). Confirming a superseded or cancelled quote is refused,
   with the reason.
+* **Quotes expire** after `PIOLET_QUOTE_VALID_HOURS` (72 by default): prices
+  and stock may have changed since. An expired quote is refused with an
+  offer to make a new one.
 
 Guardrails added after testing with the real 7B model
 ([app/piolet/agent.py](app/piolet/agent.py)), each covered by a test:
 
 | Observed with qwen2.5:7b | Guardrail |
 |---|---|
-| "five boards" sent as `area_m2=15` | When the customer gave a number but no area unit, an area is rejected and the model is told to use `pieces` |
+| "five boards" sent as `area_m2=15` | When the customer gave a number but no area unit, an area is rejected and the model is told to use `pieces`. "one"/"une" count as a number only before a board noun ("one standard board"), not in "the compact one"; a reply with no quantity keeps the kind (m² or boards) of the customer's previous message |
 | Model shortened "large-format moisture-resistant" and then asked which one | Search returns an explicit `match` / `ambiguous` decision; ties are broken with the customer's own words |
 | Asked to reduce the quantity without saying how many were left | A stock shortage ends the turn with a message written by code from the real figures |
 | Wrote an imitation quote in plain text ("Total to pay: Calculated for you.") | Plain answers that look like a quote are sent back once, then replaced by a safe reply; past quotes appear in the history only as a one-line note |
+| (found in review) could answer "yes" with "Your order is confirmed!" and reserve nothing | Plain "yes" after a quote is a fixed-rule confirmation; a plain answer claiming an order change is replaced by code |
 
 Ambiguity is handled by asking: "moisture-resistant boards" matches both
 large-format (HYD) and compact (MINI), so the assistant asks which one.
+Catalogue search ([app/piolet/catalogue.py](app/piolet/catalogue.py)) ignores
+case and hyphens; generic words such as "large" or "small" are *weak*
+keywords that only pick between otherwise equal products, so "a large
+quantity of standard boards" is STD, not a question. Prices, names and search
+words follow [config/piolet_catalogue.yaml](config/piolet_catalogue.yaml) at
+each start; stock is left alone.
 
 ### Exercise 2: sending to the right person, once
 
@@ -123,7 +153,14 @@ Rules, in order ([app/doctor/assistant.py](app/doctor/assistant.py)):
    when two patients share a phone.
 5. **Not twice:** `prescription_delivery.prescription_id` is unique, and so is
    the outbound key `prescription:<id>`. A second lab result gets "already
-   sent on <date>".
+   sent on <date>" **only if WhatsApp accepted the first send**. If that send
+   failed, the same row is sent now (still once). If its outcome is unknown,
+   the result is held for the practice (`delivery_unknown`): resending could
+   duplicate, and "already sent" could be false.
+6. **Approved means this file:** an entry may pin the approved PDF with
+   `sha256:` (printed by `scripts/prescription_hash.py`). If the file is
+   replaced afterwards, that prescription is not sent until the doctor
+   approves the new one; other patients are unaffected.
 
 Anything less than a clear match is **held** for the practice: an unknown
 number, a name mismatch, a scanned PDF with no text, several candidates, or a
@@ -136,7 +173,10 @@ waiting for the practice.
 `DOCTOR_PHONE_NUMBER_ID`. The prescriptions are a YAML file plus a folder of
 PDFs ([config/prescriptions.yaml](config/prescriptions.yaml)), read again on
 every message, so edits apply without a restart. On Cloud Run that file and
-folder live in a Cloud Storage bucket mounted into the service.
+folder live in a Cloud Storage bucket mounted **read-only** into the
+service: the internet-facing service cannot change who gets what, or what
+was approved. Received lab results go to a separate bucket that deletes them
+after a retention period (90 days by default).
 
 ### Production concerns
 
@@ -145,9 +185,10 @@ folder live in a Cloud Storage bucket mounted into the service.
   contents are never logged. Sentry (optional) collects no personal data at the
   source and a `before_send` scrub removes what remains; the contract is locked
   by [tests/test_sentry_scrub.py](tests/test_sentry_scrub.py).
-* **Errors.** Outbound calls raise `TransientError` (timeouts, 429, 5xx,
-  retried with exponential backoff and jitter) or `PermanentError` (never
-  retried). An unexpected failure is reported, recorded on the message, and
+* **Errors.** Outbound calls raise `TransientError` (429, 5xx, no
+  connection; retried with exponential backoff and jitter), `PermanentError`
+  (never retried) or, for a message send that may have gone through,
+  `DeliveryUnknown` (never retried, see the outbox above). An unexpected failure is reported, recorded on the message, and
   the sender gets one apology message, never silence.
 * **Configuration** is validated at startup
   ([app/config.py](app/config.py)): for example, the real WhatsApp transport
@@ -193,20 +234,33 @@ Production-like, with Postgres and the migration job:
 All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
 `qwen2.5:7b` on an RTX 5050 laptop.
 
+### On this version (after the review fixes)
+
 | Command | Result |
 |---|---|
 | `uv run ruff check .` · `uv run ruff format --check .` | clean |
-| `uv run mypy app` (strict) | no issues, 37 files |
-| `uv run pytest` | 76 passed (11 of them for the Twilio transport) |
-| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **27/27**: brief scenario, brief as voice notes, paraphrase, French, pieces vs m², ambiguity then clarification, stock limit, change then cancel |
-| `scripts/simulate.py` against the running server: PIOLET scenario as text and as voice notes | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!" |
+| `uv run mypy app` (strict) | no issues, 39 files |
+| `uv run pytest --cov=app` | 119 passed, 90% coverage |
+| The delivery, conversation, PIOLET, doctor and order tests on **Postgres 17** (SQLite fixtures swapped for a Postgres URL) | 52 passed |
+| Two `SenderLocks` on separate engines against Postgres 17 (two instances) | same sender: second try-lock refused, blocking waiter runs only after release; other sender: not blocked |
+| `alembic upgrade head` · `check` · `downgrade base` · `upgrade head`, on SQLite and on Postgres 17 | applied (0001 → 0002), no drift, reversible |
+| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **36/36**: the 9 earlier cases, plus "the compact one" after an area (5 boards, €44.50), a plain "Yes" confirming, "a large quantity of standard boards" |
+| `scripts/simulate.py` against the running server (console transport): brief scenario; "5 standard boards" then "Yes" | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!"; "Yes" → "Your order is confirmed!" |
 | `scripts/simulate.py --doctor`: right patient, same result again, someone else's result, unknown number | prescription sent once · "already sent" · held · held |
-| `docker build .` | image builds (623 MB compressed), runs as non-root |
-| `docker compose up --build` then the simulator against it | both exercises work on Postgres 17; first voice note answered in 6.6 s |
-| `alembic upgrade head` · `alembic check` · `alembic downgrade base` · `alembic upgrade head` (Postgres 17) | applied, no drift, reversible |
-| CI image smoke test (`docker run` + `GET /health`) | 200 |
-| `terraform fmt -check` · `terraform init -backend=false` · `terraform validate` | valid against the Google provider 6.x schema |
+| `docker build .` then the CI smoke test (`docker run` + `GET /health`, recovery sweep on) | 200, no errors from the sweep |
+| Trivy on the image (`--severity HIGH,CRITICAL --ignore-unfixed`) | nothing found |
+| `pip-audit` on the exported locked runtime dependencies | no known vulnerabilities |
+| `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 2 test runs passed |
 | `actionlint` on `.github/workflows/ci.yml` | clean, including shellcheck |
+
+### On the previous version
+
+Not re-run since the review fixes. The fixes touch the code behind these
+rows: the confirmation rules, the outbox and the Terraform layout.
+
+| Command | Result |
+|---|---|
+| `docker compose up --build` then the simulator against it | both exercises work on Postgres 17; first voice note answered in 6.6 s |
 | `gitleaks dir` on every committed folder | no leaks |
 | The CI workflow on GitHub, triggered by the first push to `main` | all six checks and the image build (with its smoke test) passed; deploy skipped because no GCP project is configured. See the repository's *Actions* tab. |
 | **Real WhatsApp, exercise 1:** Meta test number, server on this laptop behind `cloudflared`, messages typed on a real phone | "I need seven square metres of standard boards" → Quote 1, 3 × STD, €27.60 → "No, actually, five large-format moisture-resistant boards" → "Quote 2 • Replaces quote 1. … 5 pieces at €14.80 each. Total to pay: €74.00. To order, write or say "I confirm quote 2." …" → "I confirm quote 2" → "Your order is confirmed!" with reservation number |
@@ -244,11 +298,21 @@ Windows text-to-speech.
   is the next step. The service did the right thing: it logged the refusal
   as a permanent error, marked the reply as failed and did not retry in a
   loop.
-* **`terraform plan` / `apply`** and the **deploy job**: need a GCP project,
-  a Workload Identity Federation provider, and the repository variables
-  `GCP_PROJECT_ID`, `GCP_REGION`, `GCP_WIF_PROVIDER` and
-  `GCP_DEPLOY_SERVICE_ACCOUNT`. Until `GCP_PROJECT_ID` is set, the deploy job
-  is skipped and everything else runs.
+* **`terraform plan` / `apply` against a real project** and the **deploy
+  job**: need a GCP project. `terraform test` applies the configuration to a
+  mocked provider only, which checks the wiring but not Google's API-side
+  rules. The Workload Identity Federation pool and deploy account are now in
+  [infra/main.tf](infra/main.tf); `terraform output
+  github_repository_variables` gives the repository variables the deploy job
+  needs. Until `GCP_PROJECT_ID` is set, the deploy job is skipped and
+  everything else runs.
+* **The new CI jobs on GitHub** (dependency audit, `terraform test`, Trivy,
+  the no-traffic deploy): each was run locally (above), but not yet on
+  GitHub's runners.
+* **The provided sample lab results and prescriptions.** Still not available
+  here, so exercise 2 is tested with the fictitious samples. If the provided
+  lab results are scans (no text layer), every one will be held for the
+  practice unless `require_name_in_lab_result: false` or OCR is added.
 
 ### Connecting WhatsApp through the free Twilio Sandbox
 
@@ -362,26 +426,47 @@ longer, create a System User token in Business Manager.
 
 ## Deploying to Google Cloud (proposed)
 
-[infra/main.tf](infra/main.tf) creates:
-* a Cloud Run service with its own service account;
-* Secret Manager secrets that only that account can read;
-* Cloud SQL Postgres, reached through the Cloud SQL socket;
-* a versioned Cloud Storage bucket mounted at `/practice` for the doctor's files;
-* a Cloud Run job for migrations;
-* public invoke access for the webhook (requests are authenticated by the app's signature check).
+[infra/main.tf](infra/main.tf) deploys the same image as **two separate
+services**, `whatsapp-agents-piolet` and `whatsapp-agents-doctor`, so the
+sales bot (which calls an LLM) and the medical-data service share no
+identity, secret, database or bucket. Per assistant:
+* a Cloud Run service with its own service account, 1 to `max_instances`
+  instances (3 by default; per-sender ordering is a Postgres lock, so more
+  than one instance is safe);
+* Secret Manager secrets that only that account can read (the doctor's
+  service gets no LLM key);
+* its own database on a shared Cloud SQL Postgres instance, reached through
+  the Cloud SQL connector (public address with no authorised networks: only
+  IAM-authorised connector traffic gets in);
+* a Cloud Run job for its migrations.
 
-The LLM endpoint and monitoring are described in comments in that file.
+The doctor's service also gets a versioned bucket for `prescriptions.yaml`
+and the PDFs, mounted **read-only**, and a separate lab-results bucket with a
+retention rule. Shared: an Artifact Registry repository, and a deploy service
+account that GitHub Actions impersonates through Workload Identity Federation,
+limited to this repository's `main` branch. The LLM endpoint and monitoring
+are described in comments in that file.
+
+**Health data.** For a real practice in France, the doctor's part must be
+hosted under an HDS (health-data hosting) contract: apply the file in a
+separate project created under that contract with `-var 'assistants=["doctor"]'`,
+and the PIOLET part elsewhere with `-var 'assistants=["piolet"]'`.
 
 ```bash
 cd infra
 terraform init
-terraform apply -var project_id=<project> -var image=<region>-docker.pkg.dev/<project>/apps/whatsapp-agents:<sha> \
-  -var llm_base_url=<url> -var llm_model=<model> -var piolet_phone_number_id=<id>
-gcloud secrets versions add whatsapp-agents-whatsapp-access-token --data-file=-   # and the other four secrets
-gcloud run jobs execute whatsapp-agents-migrate --region <region> --wait
+terraform apply -var project_id=<project> -var github_repository=<owner>/<repo> \
+  -var image=<region>-docker.pkg.dev/<project>/apps/whatsapp-agents:<sha> \
+  -var llm_base_url=<url> -var llm_model=<model> \
+  -var piolet_phone_number_id=<id> -var doctor_phone_number_id=<id>
+# one value per secret, e.g.:
+gcloud secrets versions add whatsapp-agents-piolet-database-url --data-file=-
+gcloud run jobs execute whatsapp-agents-piolet-migrate --region <region> --wait
+terraform output github_repository_variables   # -> repository variables for CI
 ```
 
-Then set `terraform output webhook_url` as the callback URL in the Meta app.
+Then set each `terraform output webhook_urls` entry as the callback URL of
+the matching number in the Meta app.
 
 ## CI/CD
 
@@ -389,7 +474,7 @@ Then set `terraform output webhook_url` as the callback URL in the Meta app.
 
 | Event | What runs |
 |---|---|
-| Pull request to `main` | all checks |
+| Pull request to `main` | all checks, image build and scan |
 | Push to `main` | all checks, then image, then deploy (if GCP is configured) |
 | Manual (`workflow_dispatch`) | all checks; deploy only on `main` |
 
@@ -398,34 +483,40 @@ lint ─────────────┐
 typecheck ────────┤
 test ─────────────┤
 migrations-pg ────┼──> image ──> deploy
+dependency-audit ─┤
 secret-scan ──────┤
 terraform ────────┘
 ```
 
 * **lint:** `ruff check`, `ruff format --check`
 * **typecheck:** `mypy app`
-* **test:** `pytest`. The LLM is scripted, so no model or key is needed.
+* **test:** `pytest` with coverage; below 85% fails. The LLM is scripted, so no model or key is needed.
 * **migrations-pg:** on a Postgres 17 service, `upgrade head`, `check`, `downgrade base`, `upgrade head`.
+* **dependency-audit:** `pip-audit` over the exact locked runtime dependencies.
 * **secret-scan:** gitleaks over every commit.
-* **terraform:** `fmt -check`, `init -backend=false`, `validate`.
-* **image:** build, then a smoke test that starts the container and expects `GET /health` to return 200.
-* **deploy:** authenticates through Workload Identity Federation (no stored key), pushes to Artifact Registry, runs the migration job and stops if it fails, deploys the revision, then smoke-tests `/health` and checks that `/version` reports the deployed commit. It runs in the `production` environment, so required reviewers can gate it.
+* **terraform:** `fmt -check`, `init -backend=false`, `validate`, and `terraform test`, which applies the configuration to a mocked provider and checks the isolation rules (own identity per service, secrets readable by their own service only, no LLM key for the doctor, prescriptions read-only, lab-result retention).
+* **image:** build, a smoke test that starts the container and expects `GET /health` to return 200, then a Trivy scan that fails on a HIGH or CRITICAL vulnerability with a fix available.
+* **deploy:** authenticates through Workload Identity Federation (no stored key), pushes to Artifact Registry, runs each assistant's migration job and stops if one fails, deploys each new revision **with no traffic**, smoke-tests that revision's own URL (`/health`, and `/version` must report the commit), and only then moves traffic to it. It runs in the `production` environment, so required reviewers can gate it. Terraform ignores the image and traffic of the services (`lifecycle`), so a later `terraform apply` does not roll back a deploy.
+
+Every third-party action is pinned to a commit SHA.
 
 **Stop conditions:**
 * Any check failing blocks the image job, and with it the deploy.
-* A failed migration stops the deploy before traffic moves.
-* A failed smoke test fails the run.
+* A vulnerable image (HIGH/CRITICAL, fix available) is not deployed.
+* A failed migration stops the deploy before any revision changes.
+* A failed smoke test stops the deploy while the new revision has no traffic: customers stay on the previous one.
 * A newer push to a branch cancels the older run; runs on `main` queue instead.
 
 ## Known limits and next steps
 
-* **One instance.** Per-sender ordering uses an in-process lock, so Cloud Run
-  is capped at one instance. To scale out, move the lock to Postgres
-  (`pg_advisory_xact_lock` on the sender) or hand messages to Cloud Tasks with
-  one queue per sender.
-* **Failed sends are not retried automatically.** They stay `failed` in
-  `outbound_message` with their error type. A scheduled job re-sending them by
-  their idempotency key is the next step.
+* **Settings are edited by whoever runs the service, not by the doctor.**
+  The prescriptions are a YAML file plus PDFs in a bucket, and the doctor's
+  number is Meta's phone-number ID in the deployment. That meets "without
+  touching the source code", but a practice would want a small admin page
+  (upload a PDF, pick the patient, approve) writing the same registry.
+* **Sends with an unknown outcome** (`unknown` rows, `delivery_unknown` lab
+  results) need a person: the service never guesses. Meta's delivery-status
+  webhooks (`statuses`) could settle most of them automatically.
 * **Lab results that are scans** have no text to check the name against, so
   they are held. The practice can allow sending anyway, per registry, when the
   number has exactly one approved prescription

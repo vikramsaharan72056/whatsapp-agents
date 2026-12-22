@@ -1,6 +1,5 @@
 """Exercise 2 through the real webhook, inbox, registry and PDF checks."""
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -28,18 +27,6 @@ LAB_MARIE = ROOT / "samples" / "lab_results" / "lab-marie-martin.pdf"
 def client(make_client):
     test_client, _ = make_client(ScriptedChatModel({}))
     return test_client
-
-
-@pytest.fixture
-def media(settings):
-    """Put a file where the console transport "downloads" media from."""
-
-    def put(source: Path, media_id: str) -> str:
-        settings.console_media_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, settings.console_media_dir / media_id)
-        return media_id
-
-    return put
 
 
 def statuses(db) -> list[str]:

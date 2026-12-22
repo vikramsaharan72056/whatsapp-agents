@@ -8,6 +8,8 @@ validate stops sending altogether rather than sending on a guess.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,8 +18,11 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.common.errors import PermanentError
+from app.common.logging import log_event
 
 PDF_MAGIC = b"%PDF-"
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_phone(value: str) -> str:
@@ -36,6 +41,10 @@ class _Entry(BaseModel):
     patient_phone: str
     file: str
     approved: bool = False
+    # Optional pin of the exact file the doctor approved (sha256 of the PDF,
+    # printed by scripts/prescription_hash.py). If the file is replaced after
+    # approval, that prescription is not sent until the doctor approves again.
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
     @field_validator("patient_phone")
     @classmethod
@@ -99,14 +108,26 @@ def load_registry(path: Path) -> Registry:
         file_path = (base / entry.file).resolve()
         if base not in file_path.parents:
             raise PermanentError("registry", f"prescription {entry.id}: file outside the folder")
-        if entry.approved:
+        approved = entry.approved
+        if approved:
             _check_pdf(entry.id, file_path)
+            if entry.sha256 and entry.sha256.lower() != _file_sha256(file_path):
+                # Only this prescription stops: the others are unaffected.
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "doctor.file_changed_after_approval",
+                    prescription_id=entry.id,
+                )
+                approved = False
         prescriptions.append(
-            Prescription(
-                entry.id, entry.patient_name, entry.patient_phone, file_path, entry.approved
-            )
+            Prescription(entry.id, entry.patient_name, entry.patient_phone, file_path, approved)
         )
     return Registry(data.doctor_name, data.require_name_in_lab_result, prescriptions)
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _check_pdf(prescription_id: str, path: Path) -> None:

@@ -39,6 +39,11 @@ ALLOWED_FIELDS = frozenset(
         "delivery_id",
         "count",
         "transport",
+        # inbox.recovered counters
+        "unknown",
+        "reprocessed",
+        "gave_up",
+        "resent",
     }
 )
 

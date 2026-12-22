@@ -32,6 +32,37 @@ def test_catalogue_search_resolves_and_flags_ambiguity(session: Session) -> None
     assert sorted(h.product.ref for h in ambiguous) == ["HYD", "MINI"]
 
 
+@pytest.mark.parametrize(
+    ("query", "refs"),
+    [
+        # "large" is a weak word: it does not compete with "standard".
+        ("a large quantity of standard boards", ["STD"]),
+        # ... but it still picks between two otherwise equal products.
+        ("large moisture resistant boards", ["HYD"]),
+        ("Large-Format moisture resistant", ["HYD"]),  # hyphens and case do not matter
+        ("5 plaques hydrofuges grand format", ["HYD"]),
+        ("the compact ones", ["MINI"]),
+    ],
+)
+def test_catalogue_search_weak_words(session: Session, query: str, refs: list[str]) -> None:
+    assert [h.product.ref for h in top_matches(search_catalogue(session, query))] == refs
+
+
+def test_catalogue_reload_updates_prices_not_stock(
+    session: Session, settings: Settings, tmp_path
+) -> None:
+    session.get(Product, "HYD").stock = 7  # reservations consumed some
+    changed = settings.piolet_catalogue_file.read_text(encoding="utf-8").replace(
+        '"14.80"', '"15.10"'
+    )
+    path = tmp_path / "catalogue.yaml"
+    path.write_text(changed, encoding="utf-8")
+
+    assert seed_catalogue(session, path) == 0
+    hyd = session.get(Product, "HYD")
+    assert (hyd.unit_price_eur, hyd.stock) == (Decimal("15.10"), 7)
+
+
 def test_new_quote_supersedes_the_open_one(session: Session) -> None:
     first = orders.create_quote(session, PHONE, [LineRequest("STD", area_m2=Decimal(7))])
     second = orders.create_quote(session, PHONE, [LineRequest("HYD", pieces=5)])
