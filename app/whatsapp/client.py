@@ -1,8 +1,9 @@
 """Outbound WhatsApp calls.
 
-Two implementations share one interface:
+Three implementations share one interface:
 
 * ``MetaWhatsAppClient`` talks to the WhatsApp Cloud API.
+* ``TwilioWhatsAppClient`` (in ``twilio.py``) talks to Twilio's WhatsApp API.
 * ``ConsoleWhatsAppClient`` sends nothing; it logs the message and reads
   "downloaded" media from a local folder. It lets the whole app run end to end
   without a Meta account (tests, the simulator).
@@ -31,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 SERVICE = "whatsapp"
 
-_retry_transient = retry(
+retry_transient = retry(
     retry=retry_if_exception_type(TransientError),
     stop=stop_after_attempt(4),
     wait=wait_exponential_jitter(multiplier=0.5, max=8),
@@ -91,7 +92,7 @@ class MetaWhatsAppClient:
             },
         )
 
-    @_retry_transient
+    @retry_transient
     def download_media(self, media_id: str) -> bytes:
         # Two steps: the media ID resolves to a short-lived URL, which needs the
         # same bearer token.
@@ -103,7 +104,7 @@ class MetaWhatsAppClient:
 
     # -- internals ------------------------------------------------------------------
 
-    @_retry_transient
+    @retry_transient
     def _send_message(self, phone_number_id: str, payload: dict[str, Any]) -> str:
         response = self._request("POST", f"{self._base}/{phone_number_id}/messages", json=payload)
         messages = response.json().get("messages") or [{}]
@@ -112,7 +113,7 @@ class MetaWhatsAppClient:
             raise PermanentError(SERVICE, "send returned no message id")
         return str(message_id)
 
-    @_retry_transient
+    @retry_transient
     def _upload_media(self, phone_number_id: str, file_path: Path) -> str:
         mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
         with file_path.open("rb") as fh:

@@ -4,6 +4,9 @@
     uv run python scripts/check_whatsapp.py --waba <WhatsApp Business Account ID>
     uv run python scripts/check_whatsapp.py --waba <ID> --subscribe
 
+With WHATSAPP_TRANSPORT=twilio it checks the Twilio account SID and auth
+token instead, and prints the webhook URL to paste into the Sandbox settings.
+
 For each configured Phone number ID: confirms the access token can see it,
 prints the number, and prints whether Meta currently lets it send, with
 Meta's own reason when it does not (incomplete business profile, payment
@@ -55,6 +58,9 @@ def main() -> None:
     except ValueError as exc:
         sys.exit(f"✗ .env is incomplete:\n{exc}")
 
+    if settings.whatsapp_transport == "twilio":
+        sys.exit(check_twilio(settings))
+
     token = settings.whatsapp_access_token.get_secret_value()
     problems = []
     if settings.whatsapp_transport != "meta":
@@ -85,6 +91,28 @@ def main() -> None:
             ok &= check_app_link(http, base, args.waba, subscribe=args.subscribe)
     print(f"\nGraph API version in use: {settings.whatsapp_api_version}")
     sys.exit(0 if ok else 1)
+
+
+def check_twilio(settings: Settings) -> int:
+    sid = settings.twilio_account_sid
+    url = f"{settings.twilio_api_base_url}/2010-04-01/Accounts/{sid}.json"
+    auth = (sid, settings.twilio_auth_token.get_secret_value())
+    response = httpx.get(url, auth=auth, timeout=15)
+    if not response.is_success:
+        status = response.status_code
+        print(f"✗ Twilio rejected TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN (HTTP {status})")
+        return 1
+    data = response.json()
+    name, state, kind = data.get("friendly_name"), data.get("status"), data.get("type")
+    print(f"✓ Twilio account: {name} ({state}, {kind})")
+    for name, number in (
+        ("PIOLET_PHONE_NUMBER_ID", settings.piolet_phone_number_id),
+        ("DOCTOR_PHONE_NUMBER_ID", settings.doctor_phone_number_id),
+    ):
+        print(f"{'✓' if number else '-'} {name}: {number or 'not set (that assistant is off)'}")
+    webhook = settings.public_base_url.rstrip("/") + "/twilio/webhook"
+    print(f"\nSandbox settings > 'When a message comes in' (POST): {webhook}")
+    return 0
 
 
 def check_number(http: httpx.Client, base: str, name: str, number_id: str) -> bool:

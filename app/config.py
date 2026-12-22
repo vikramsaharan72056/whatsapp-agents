@@ -18,11 +18,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class WhatsAppTransport(StrEnum):
     """Where outbound messages go.
 
-    `meta` calls the WhatsApp Cloud API. `console` records messages in the
-    database and the log only; it is for local runs and the simulator.
+    `meta` calls the WhatsApp Cloud API. `twilio` calls Twilio's WhatsApp API
+    (its free Sandbox needs no Meta business account). `console` records
+    messages in the database and the log only; it is for local runs and the
+    simulator.
     """
 
     META = "meta"
+    TWILIO = "twilio"
     CONSOLE = "console"
 
 
@@ -41,9 +44,18 @@ class Settings(BaseSettings):
     whatsapp_app_secret: SecretStr = SecretStr("")
     whatsapp_verify_token: SecretStr = SecretStr("")
     # The business number each assistant answers on. Meta identifies the
-    # receiving number by its phone_number_id, so routing keys on that.
+    # receiving number by its phone_number_id, so routing keys on that. With
+    # Twilio it is the WhatsApp number itself, e.g. +14155238886.
     piolet_phone_number_id: str = ""
     doctor_phone_number_id: str = ""
+    # --- Twilio (WHATSAPP_TRANSPORT=twilio) ----------------------------------------
+    twilio_account_sid: str = ""
+    twilio_auth_token: SecretStr = SecretStr("")
+    twilio_api_base_url: str = "https://api.twilio.com"
+    # The public HTTPS address of this service, as Twilio calls it. Twilio
+    # signs that exact URL, and downloads the documents it sends from it.
+    public_base_url: str = ""
+
     # Local media folder the console transport reads "downloaded" media from.
     console_media_dir: Path = Path("./data/media")
 
@@ -100,6 +112,26 @@ class Settings(BaseSettings):
             ]
             if missing:
                 raise ValueError(f"WHATSAPP_TRANSPORT=meta requires: {', '.join(missing)}")
+            if not (self.piolet_phone_number_id or self.doctor_phone_number_id):
+                raise ValueError("Set PIOLET_PHONE_NUMBER_ID and/or DOCTOR_PHONE_NUMBER_ID")
+        return self
+
+    @model_validator(mode="after")
+    def _twilio_transport_needs_credentials(self) -> Settings:
+        if self.whatsapp_transport is WhatsAppTransport.TWILIO:
+            missing = [
+                name
+                for name, value in (
+                    ("TWILIO_ACCOUNT_SID", self.twilio_account_sid),
+                    ("TWILIO_AUTH_TOKEN", self.twilio_auth_token.get_secret_value()),
+                    ("PUBLIC_BASE_URL", self.public_base_url),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"WHATSAPP_TRANSPORT=twilio requires: {', '.join(missing)}")
+            if not self.public_base_url.startswith("https://"):
+                raise ValueError("PUBLIC_BASE_URL must be an https:// address")
             if not (self.piolet_phone_number_id or self.doctor_phone_number_id):
                 raise ValueError("Set PIOLET_PHONE_NUMBER_ID and/or DOCTOR_PHONE_NUMBER_ID")
         return self

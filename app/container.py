@@ -18,6 +18,7 @@ from app.piolet.assistant import PioletAssistant
 from app.piolet.catalogue import seed_catalogue
 from app.speech.transcriber import Transcriber, build_transcriber
 from app.whatsapp.client import ConsoleWhatsAppClient, MetaWhatsAppClient, WhatsAppClient
+from app.whatsapp.twilio import MediaLinks, TwilioWhatsAppClient, digits_only
 
 
 @dataclass
@@ -26,9 +27,26 @@ class Container:
     db: Database
     whatsapp: WhatsAppClient
     inbox: Inbox
+    # Set with the Twilio transport: signed public links to outgoing documents.
+    media_links: MediaLinks | None = None
 
 
-def build_whatsapp(settings: Settings) -> WhatsAppClient:
+def build_media_links(settings: Settings) -> MediaLinks | None:
+    if settings.whatsapp_transport is not WhatsAppTransport.TWILIO:
+        return None
+    return MediaLinks.from_auth_token(
+        settings.twilio_auth_token.get_secret_value(), settings.public_base_url
+    )
+
+
+def build_whatsapp(settings: Settings, media_links: MediaLinks | None) -> WhatsAppClient:
+    if settings.whatsapp_transport is WhatsAppTransport.TWILIO and media_links is not None:
+        return TwilioWhatsAppClient(
+            account_sid=settings.twilio_account_sid,
+            auth_token=settings.twilio_auth_token.get_secret_value(),
+            media_links=media_links,
+            base_url=settings.twilio_api_base_url,
+        )
     if settings.whatsapp_transport is WhatsAppTransport.META:
         return MetaWhatsAppClient(
             base_url=settings.whatsapp_api_base_url,
@@ -61,17 +79,23 @@ def build_container(
     with db.session() as session:
         seed_catalogue(session, settings.piolet_catalogue_file)
 
-    whatsapp = whatsapp or build_whatsapp(settings)
+    media_links = build_media_links(settings)
+    whatsapp = whatsapp or build_whatsapp(settings, media_links)
     transcriber = transcriber or build_transcriber(settings.speech_model, settings.speech_device)
     agent = OrderAgent(chat_model or build_chat_model(settings), settings.llm_max_tool_rounds)
 
+    # Twilio identifies the business number by the number itself, which the
+    # webhook parser reduces to digits; Meta uses an opaque phone_number_id.
+    route_key = (
+        digits_only if settings.whatsapp_transport is WhatsAppTransport.TWILIO else str.strip
+    )
     routes: dict[str, Route] = {}
     handlers: dict[Route, RouteHandler] = {}
     if settings.piolet_phone_number_id:
-        routes[settings.piolet_phone_number_id] = Route.PIOLET
+        routes[route_key(settings.piolet_phone_number_id)] = Route.PIOLET
         handlers[Route.PIOLET] = PioletAssistant(agent, whatsapp, transcriber)
     if settings.doctor_phone_number_id:
-        routes[settings.doctor_phone_number_id] = Route.DOCTOR
+        routes[route_key(settings.doctor_phone_number_id)] = Route.DOCTOR
         handlers[Route.DOCTOR] = DoctorAssistant(
             whatsapp,
             settings.prescriptions_file,
@@ -89,4 +113,6 @@ def build_container(
             Route.DOCTOR: doctor_assistant.ERROR_MESSAGE,
         },
     )
-    return Container(settings=settings, db=db, whatsapp=whatsapp, inbox=inbox)
+    return Container(
+        settings=settings, db=db, whatsapp=whatsapp, inbox=inbox, media_links=media_links
+    )
