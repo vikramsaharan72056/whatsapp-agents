@@ -12,6 +12,8 @@ about other patients or about why:
    phone), the name picks the one; if it cannot, nothing is sent.
 5. Not twice: a prescription already delivered is never sent again
    (unique ``prescription_delivery.prescription_id`` + unique outbound key).
+   "Already sent" is said only when WhatsApp accepted it; a failed send is
+   sent when the patient asks again, and an unknown outcome is held.
 
 No LLM is involved: every step here has a right answer, and a wrong one sends
 medical data to the wrong person.
@@ -27,12 +29,13 @@ from sqlalchemy.orm import Session
 
 from app.common.errors import IntegrationError
 from app.common.logging import log_event
+from app.db import as_utc
 from app.doctor import lab_result
 from app.doctor.lab_result import NameCheck
 from app.doctor.models import LabResult, LabResultStatus, PrescriptionDelivery
 from app.doctor.registry import Prescription, Registry, load_registry
 from app.inbox.handler import Reply
-from app.inbox.models import InboundMessage
+from app.inbox.models import InboundMessage, OutboundMessage, OutboundStatus
 from app.whatsapp.client import WhatsAppClient
 
 logger = logging.getLogger(__name__)
@@ -135,29 +138,70 @@ class DoctorAssistant:
             )
             return [Reply(body=RECEIVED_FOR_REVIEW)]
 
+        key = delivery_key(prescription.id)
         existing = session.scalars(
             select(PrescriptionDelivery).where(
                 PrescriptionDelivery.prescription_id == prescription.id
             )
         ).first()
         if existing is not None:
+            # "Already sent" only when WhatsApp accepted it. A send that failed
+            # (or never ran) is retried by returning the same keyed reply: the
+            # inbox re-queues the existing row, so it is still sent once.
+            outbound = session.scalars(
+                select(OutboundMessage).where(
+                    OutboundMessage.idempotency_key == existing.outbound_key
+                )
+            ).first()
+            sent = outbound is not None and outbound.status == OutboundStatus.SENT
+            if sent and outbound is not None:
+                self._record(
+                    session, inbound, LabResultStatus.ALREADY_SENT, path, data, prescription.id
+                )
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "doctor.already_sent",
+                    phone=phone,
+                    prescription_id=prescription.id,
+                    delivery_id=existing.id,
+                )
+                sent_at = as_utc(outbound.sent_at or existing.created_at)
+                return [Reply(body=already_sent_message(sent_at.strftime("%d/%m/%Y")))]
+            if outbound is not None and outbound.status in (
+                OutboundStatus.SENDING,
+                OutboundStatus.UNKNOWN,
+            ):
+                # WhatsApp may have it: sending again could duplicate a
+                # prescription, saying "already sent" could be false.
+                self._record(
+                    session, inbound, LabResultStatus.DELIVERY_UNKNOWN, path, data, prescription.id
+                )
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "doctor.delivery_unknown",
+                    phone=phone,
+                    prescription_id=prescription.id,
+                    status=outbound.status,
+                )
+                return [Reply(body=RECEIVED_FOR_REVIEW)]
             self._record(
-                session, inbound, LabResultStatus.ALREADY_SENT, path, data, prescription.id
+                session, inbound, LabResultStatus.SENT_PRESCRIPTION, path, data, prescription.id
             )
             log_event(
                 logger,
                 logging.INFO,
-                "doctor.already_sent",
+                "doctor.prescription_resend",
                 phone=phone,
                 prescription_id=prescription.id,
-                delivery_id=existing.id,
+                status=outbound.status if outbound else None,
             )
-            return [Reply(body=already_sent_message(existing.created_at.strftime("%d/%m/%Y")))]
+            return [self._prescription_reply(registry, prescription, key)]
 
         result = self._record(
             session, inbound, LabResultStatus.SENT_PRESCRIPTION, path, data, prescription.id
         )
-        key = delivery_key(prescription.id)
         session.add(
             PrescriptionDelivery(
                 prescription_id=prescription.id,
@@ -175,16 +219,18 @@ class DoctorAssistant:
             phone=phone,
             prescription_id=prescription.id,
         )
-        return [
-            Reply(
-                body=prescription_caption(registry.doctor_name),
-                document=prescription.path,
-                filename=prescription.path.name,
-                dedupe_key=key,
-            )
-        ]
+        return [self._prescription_reply(registry, prescription, key)]
 
     # ------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _prescription_reply(registry: Registry, prescription: Prescription, key: str) -> Reply:
+        return Reply(
+            body=prescription_caption(registry.doctor_name),
+            document=prescription.path,
+            filename=prescription.path.name,
+            dedupe_key=key,
+        )
 
     @staticmethod
     def _is_pdf_message(inbound: InboundMessage) -> bool:

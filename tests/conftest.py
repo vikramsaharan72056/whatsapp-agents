@@ -109,7 +109,20 @@ def settings(tmp_path: Path, registry_file: Path) -> Settings:
         lab_results_dir=tmp_path / "lab_results",
         console_media_dir=tmp_path / "media",
         log_level="WARNING",
+        recovery_interval_seconds=0,
     )
+
+
+@pytest.fixture
+def media(settings: Settings) -> Callable[[Path, str], str]:
+    """Put a file where the console transport "downloads" media from."""
+
+    def put(source: Path, media_id: str) -> str:
+        settings.console_media_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, settings.console_media_dir / media_id)
+        return media_id
+
+    return put
 
 
 @pytest.fixture

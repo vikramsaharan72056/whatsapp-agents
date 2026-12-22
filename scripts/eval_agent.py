@@ -98,6 +98,28 @@ CASES = [
             ("the large format ones", has_total("59.20")),
         ],
     ),
+    # Answering the ambiguity question with "the compact one": "one" is not a
+    # board count, the 7 m² from the first message still applies (5 boards).
+    Case(
+        "ambiguous_area_then_one",
+        [
+            ("I need 7 square metres of moisture-resistant boards", is_question),
+            ("the compact one", has_total("44.50")),
+        ],
+    ),
+    # A plain "yes" right after a quote confirms it (fixed rule, not the model).
+    Case(
+        "yes_confirms",
+        [
+            ("5 standard boards please", has_total("46.00")),
+            ("Yes", confirmed),
+        ],
+    ),
+    # "large" here is about the quantity, not the large-format board.
+    Case(
+        "large_quantity_of_standard",
+        [("I need a large quantity of standard boards, 30 of them", has_total("276.00"))],
+    ),
     Case(
         "stock_limit",
         [

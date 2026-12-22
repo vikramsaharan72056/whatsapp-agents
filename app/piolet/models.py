@@ -29,6 +29,7 @@ class QuoteStatus(StrEnum):
     SUPERSEDED = "superseded"
     CANCELLED = "cancelled"
     CONFIRMED = "confirmed"
+    EXPIRED = "expired"
 
 
 class Product(Base):
@@ -41,6 +42,9 @@ class Product(Base):
     unit_price_eur: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     stock: Mapped[int] = mapped_column(Integer)
     keywords: Mapped[str] = mapped_column(String(512), default="")
+    # Generic words ("large", "small") that describe the product but also
+    # appear in unrelated phrases ("a large quantity of standard boards").
+    weak_keywords: Mapped[str] = mapped_column(String(512), default="", server_default="")
 
 
 class Quote(Base):

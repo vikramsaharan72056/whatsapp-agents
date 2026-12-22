@@ -1,7 +1,13 @@
-# PIOLET starting catalogue. Loaded into the database on first start
-# (existing products are left alone, so stock changes are not overwritten).
+# PIOLET starting catalogue. Loaded into the database at start: new products
+# are inserted; for existing ones the name, price and search words follow this
+# file but stock is left alone, so reservations are not undone.
+#
 # `keywords` feed the catalogue search; French terms are included because
-# PIOLET's customers write in French as well as English.
+# PIOLET's customers write in French as well as English. Hyphens do not
+# matter ("large-format" = "large format").
+# `weak_keywords` are generic words that only help choose between products
+# that otherwise match equally: "large" in "a large quantity of standard
+# boards" must not pull in the large-format board.
 products:
   - ref: STD
     name: Standard board
@@ -15,11 +21,13 @@ products:
     area_per_board_m2: "3"
     unit_price_eur: "14.80"
     stock: 12
-    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, large, large-format, big, grand, "grand format"]
+    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, hydrofuges, large-format, grand format, grands formats]
+    weak_keywords: [large, big, grand, grande, grandes]
 
   - ref: MINI
     name: Compact moisture-resistant board
     area_per_board_m2: "1.5"
     unit_price_eur: "8.90"
     stock: 20
-    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, compact, small, mini, petit, "petit format"]
+    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, hydrofuges, compact, compacte, compactes, mini, petit format, petits formats]
+    weak_keywords: [small, petit, petite, petites]

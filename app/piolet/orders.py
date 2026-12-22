@@ -7,18 +7,21 @@ Invariants:
 * Confirming reserves stock atomically: every line is decremented with a
   conditional UPDATE (``stock >= quantity``), all or nothing.
 * A quote is reserved at most once (unique ``reservation.quote_id``).
+* A quote can be confirmed only while it is valid (``valid_for`` from its
+  creation): prices and stock it was based on may have changed since.
 """
 
 from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.db import utcnow
+from app.db import as_utc, utcnow
 from app.piolet.models import Product, Quote, QuoteLine, QuoteStatus, Reservation
 from app.piolet.pricing import InvalidLineRequest, LineRequest, PricedLine, money, price_line
 
@@ -166,6 +169,12 @@ class QuoteNotActive:
 
 
 @dataclass(frozen=True)
+class QuoteExpired:
+    quote: Quote
+    valid_for: timedelta
+
+
+@dataclass(frozen=True)
 class OutOfStockAtConfirmation:
     quote: Quote
     shortages: list[StockShortage]
@@ -177,12 +186,19 @@ ConfirmOutcome = (
     | NoActiveQuote
     | QuoteNotFound
     | QuoteNotActive
+    | QuoteExpired
     | OutOfStockAtConfirmation
 )
 
 
-def confirm_quote(session: Session, customer_phone: str, number: int | None) -> ConfirmOutcome:
-    """Confirm quote ``number`` (or the active quote when ``number`` is None)."""
+def confirm_quote(
+    session: Session,
+    customer_phone: str,
+    number: int | None,
+    valid_for: timedelta | None = None,
+) -> ConfirmOutcome:
+    """Confirm quote ``number`` (or the active quote when ``number`` is None).
+    ``valid_for`` None means quotes do not expire."""
     current = active_quote(session, customer_phone)
     active_number = current.number if current else None
 
@@ -203,6 +219,10 @@ def confirm_quote(session: Session, customer_phone: str, number: int | None) -> 
         return AlreadyConfirmed(quote, existing)
     if quote.status != QuoteStatus.ACTIVE:
         return QuoteNotActive(quote, active_number)
+    if valid_for is not None and as_utc(quote.created_at) + valid_for < utcnow():
+        quote.status = QuoteStatus.EXPIRED
+        quote.closed_at = utcnow()
+        return QuoteExpired(quote, valid_for)
 
     # Stock moves only inside this savepoint: if any line is short, every
     # decrement made for the earlier lines is rolled back with it.

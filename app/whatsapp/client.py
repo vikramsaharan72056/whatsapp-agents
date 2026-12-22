@@ -25,7 +25,12 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from app.common.errors import PermanentError, TransientError, classify_http_status
+from app.common.errors import (
+    PermanentError,
+    TransientError,
+    classify_http_status,
+    transport_error,
+)
 from app.common.logging import log_event
 
 logger = logging.getLogger(__name__)
@@ -106,7 +111,11 @@ class MetaWhatsAppClient:
 
     @retry_transient
     def _send_message(self, phone_number_id: str, payload: dict[str, Any]) -> str:
-        response = self._request("POST", f"{self._base}/{phone_number_id}/messages", json=payload)
+        # Not idempotent: a failure after the request left is DeliveryUnknown,
+        # not retried, so a timeout cannot turn into a second message.
+        response = self._request(
+            "POST", f"{self._base}/{phone_number_id}/messages", idempotent=False, json=payload
+        )
         messages = response.json().get("messages") or [{}]
         message_id = messages[0].get("id")
         if not message_id:
@@ -128,11 +137,13 @@ class MetaWhatsAppClient:
             raise PermanentError(SERVICE, "media upload returned no id")
         return str(media_id)
 
-    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+    def _request(
+        self, method: str, url: str, *, idempotent: bool = True, **kwargs: Any
+    ) -> httpx.Response:
         try:
             response = self._http.request(method, url, **kwargs)
         except httpx.TransportError as exc:
-            raise TransientError(SERVICE, f"network error: {type(exc).__name__}") from exc
+            raise transport_error(SERVICE, exc, idempotent=idempotent) from exc
         if response.is_success:
             return response
         # Meta's error body can echo the request (phone numbers, text), so only

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from app.piolet import messages, orders
 from app.piolet.agent import (
     AgentGaveUp,
     AskCustomer,
+    ClaimedOrderChange,
     NotEnoughStock,
     OrderAgent,
     PlainReply,
@@ -33,11 +35,16 @@ HISTORY_MESSAGES = 6
 
 class PioletAssistant:
     def __init__(
-        self, agent: OrderAgent, whatsapp: WhatsAppClient, transcriber: Transcriber
+        self,
+        agent: OrderAgent,
+        whatsapp: WhatsAppClient,
+        transcriber: Transcriber,
+        quote_valid_for: timedelta | None = None,
     ) -> None:
         self._agent = agent
         self._whatsapp = whatsapp
         self._transcriber = transcriber
+        self._quote_valid_for = quote_valid_for
 
     def prepare(self, inbound: InboundMessage) -> None:
         if inbound.message_type != "audio" or inbound.transcript or not inbound.media_id:
@@ -80,10 +87,17 @@ class PioletAssistant:
 
     def _answer(self, session: Session, inbound: InboundMessage, text: str) -> str:
         phone = inbound.from_phone
-        intent = detect_intent(text)
+        open_quote = orders.active_quote(session, phone)
+        intent = detect_intent(
+            text,
+            awaiting_confirmation=open_quote is not None
+            and _last_reply_asks_to_confirm(session, phone, open_quote.number),
+        )
 
         if isinstance(intent, ConfirmIntent):
-            outcome = orders.confirm_quote(session, phone, intent.quote_number)
+            outcome = orders.confirm_quote(
+                session, phone, intent.quote_number, valid_for=self._quote_valid_for
+            )
             log_event(
                 logger, logging.INFO, "piolet.confirm", phone=phone, status=type(outcome).__name__
             )
@@ -111,7 +125,7 @@ class PioletAssistant:
             message=text,
             history=_history(session, phone, before_id=inbound.id),
             catalogue=catalogue,
-            current_quote=orders.active_quote(session, phone),
+            current_quote=open_quote,
         )
         log_event(
             logger,
@@ -132,10 +146,25 @@ class PioletAssistant:
                 return reply
             case NotEnoughStock(shortage=shortage):
                 return messages.stock_problem_message(shortage)
+            case ClaimedOrderChange(open_quote_number=number):
+                return messages.how_to_order_message(number)
         return messages.GAVE_UP_MESSAGE
 
 
 _QUOTE_HEADER = re.compile(r"^Quote (\d+)", re.MULTILINE)
+
+
+def _last_reply_asks_to_confirm(session: Session, phone: str, quote_number: int) -> bool:
+    """Whether the last message sent to the customer asked them to confirm
+    this quote. Only then does a plain "yes" confirm it; after a question
+    such as "large-format or compact?", "yes" is just an answer."""
+    body = session.scalar(
+        select(OutboundMessage.body)
+        .where(OutboundMessage.to_phone == phone, OutboundMessage.route == Route.PIOLET)
+        .order_by(OutboundMessage.id.desc())
+        .limit(1)
+    )
+    return bool(body) and f"I confirm quote {quote_number}." in (body or "")
 
 
 def _history_text(body: str) -> str:

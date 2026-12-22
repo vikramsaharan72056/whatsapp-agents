@@ -72,6 +72,9 @@ class Settings(BaseSettings):
 
     # --- PIOLET ----------------------------------------------------------------
     piolet_catalogue_file: Path = Path("./config/piolet_catalogue.yaml")
+    # A quote can be confirmed for this long after it was sent (prices and
+    # stock may have moved since). 0 = quotes never expire.
+    piolet_quote_valid_hours: int = Field(default=72, ge=0)
 
     # --- Doctor (exercise 2) ---------------------------------------------------------
     # Which patient gets which approved prescription. Edited by the practice;
@@ -80,6 +83,16 @@ class Settings(BaseSettings):
     # Where received lab results are stored for the doctor.
     lab_results_dir: Path = Path("./data/lab_results")
     max_lab_result_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+
+    # --- Recovery ------------------------------------------------------------------
+    # How often each instance sweeps for messages that were never finished
+    # (instance died), stuck sends and retryable failed sends. 0 = off (tests;
+    # or run `scripts/recover.py` from a scheduled job instead).
+    recovery_interval_seconds: float = Field(default=60, ge=0)
+    # A message or send untouched for this long is considered abandoned.
+    # Above the slowest normal turn (LLM rounds, transcription).
+    recovery_stale_after_seconds: int = Field(default=900, ge=30)
+    recovery_max_attempts: int = Field(default=3, ge=1, le=10)
 
     # --- Observability -----------------------------------------------------------
     sentry_dsn: SecretStr = SecretStr("")

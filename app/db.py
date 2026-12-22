@@ -19,6 +19,11 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def as_utc(value: datetime) -> datetime:
+    """SQLite returns timestamps without a time zone; they are stored as UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 def build_engine(database_url: str) -> Engine:
     if database_url.startswith("sqlite"):
         db_path = database_url.removeprefix("sqlite:///")

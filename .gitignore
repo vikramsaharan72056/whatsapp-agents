@@ -12,3 +12,5 @@ data/
 
 # The client's test brief: not published with the code.
 Technical_Test_English.pdf
+.coverage
+coverage.xml
