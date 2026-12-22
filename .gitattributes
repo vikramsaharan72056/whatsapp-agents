@@ -1,0 +1,5 @@
+# LF line endings in the repository and on checkout, on every OS.
+* text=auto eol=lf
+# Never touch these: PDFs carry byte offsets that line-ending conversion breaks.
+*.pdf binary
+*.wav binary
