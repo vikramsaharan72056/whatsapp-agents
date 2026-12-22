@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     # --- WhatsApp Cloud API -------------------------------------------------
     whatsapp_transport: WhatsAppTransport = WhatsAppTransport.CONSOLE
     whatsapp_api_base_url: str = "https://graph.facebook.com"
-    whatsapp_api_version: str = "v21.0"
+    whatsapp_api_version: str = "v25.0"
     whatsapp_access_token: SecretStr = SecretStr("")
     whatsapp_app_secret: SecretStr = SecretStr("")
     whatsapp_verify_token: SecretStr = SecretStr("")
