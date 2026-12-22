@@ -306,9 +306,9 @@ Windows text-to-speech.
   github_repository_variables` gives the repository variables the deploy job
   needs. Until `GCP_PROJECT_ID` is set, the deploy job is skipped and
   everything else runs.
-* **The new CI jobs on GitHub** (dependency audit, `terraform test`, Trivy,
-  the no-traffic deploy): each was run locally (above), but not yet on
-  GitHub's runners.
+* **The no-traffic deploy job on GitHub**: skipped until a GCP project is
+  configured. The other new CI jobs (dependency audit, `terraform test`,
+  coverage gate, Trivy) passed on GitHub's runners on pull request #1.
 * **The provided sample lab results and prescriptions.** Still not available
   here, so exercise 2 is tested with the fictitious samples. If the provided
   lab results are scans (no text layer), every one will be held for the
