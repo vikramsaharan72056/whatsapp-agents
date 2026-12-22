@@ -111,9 +111,27 @@ variable "llm_model" {
 }
 
 variable "max_instances" {
-  description = "Upper bound of instances per service. Per-sender ordering is a Postgres advisory lock, so more than one instance is safe."
+  description = "Upper bound of instances per service. Per-sender ordering is a Postgres advisory lock, so more than one instance is safe; the limit is database connections (see db_max_connections)."
   type        = number
-  default     = 3
+  default     = 1
+}
+
+variable "db_tier" {
+  description = "Cloud SQL machine tier."
+  type        = string
+  default     = "db-f1-micro" # demo size; db-custom-1-3840 or larger for production
+}
+
+variable "db_max_connections" {
+  description = "max_connections of db_tier (Cloud SQL default: 25 for db-f1-micro, 50 for db-g1-small, 100 for 3.75 GB). Raise it together with db_tier."
+  type        = number
+  default     = 25
+}
+
+variable "db_connections_per_instance" {
+  description = "Connection pool of one instance (pool + overflow). A conversation in progress holds up to 2 connections, so an instance runs (n - 2) / 2 conversations at once and queues the rest."
+  type        = number
+  default     = 10
 }
 
 variable "lab_result_retention_days" {
@@ -223,8 +241,8 @@ resource "google_sql_database_instance" "main" {
   deletion_protection = true
 
   settings {
-    tier              = "db-f1-micro" # demo size; db-custom-1-3840 or larger for production
-    availability_type = "ZONAL"       # REGIONAL for production
+    tier              = var.db_tier
+    availability_type = "ZONAL" # REGIONAL for production
     backup_configuration {
       enabled                        = true
       point_in_time_recovery_enabled = true
@@ -355,6 +373,14 @@ resource "google_cloud_run_v2_service" "app" {
         name  = each.value.phone_env
         value = each.value.phone_number_id
       }
+      env {
+        name  = "DB_POOL_SIZE"
+        value = tostring(ceil(var.db_connections_per_instance / 2))
+      }
+      env {
+        name  = "DB_MAX_OVERFLOW"
+        value = tostring(floor(var.db_connections_per_instance / 2))
+      }
       dynamic "env" {
         for_each = each.value.env
         content {
@@ -433,6 +459,14 @@ resource "google_cloud_run_v2_service" "app" {
       client,
       client_version,
     ]
+    # Every instance of every service may open its whole pool at once; that
+    # must fit in the database, with 5 connections kept for migration jobs
+    # and Cloud SQL's own. Past it, requests would wait on the database and
+    # fail. Raise db_tier and db_max_connections to allow more instances.
+    precondition {
+      condition     = length(local.assistants) * var.max_instances * var.db_connections_per_instance <= var.db_max_connections - 5
+      error_message = "Too many database connections: ${length(local.assistants)} services x ${var.max_instances} instances x ${var.db_connections_per_instance} connections exceeds db_max_connections (${var.db_max_connections}) - 5. Lower max_instances or raise db_tier and db_max_connections."
+    }
   }
 
   depends_on = [

@@ -272,3 +272,62 @@ def test_send_that_never_connected_is_retried(no_backoff) -> None:
     client, seen = meta_client(handler)
     assert client.send_text("123", JEAN, "hello") == "wamid.out"
     assert len(seen) == 3
+
+
+# -- concurrency fits the connection pool -------------------------------------------
+
+
+@pytest.mark.parametrize(("connections", "conversations"), [(20, 9), (10, 4), (4, 1), (1, 1)])
+def test_concurrency_cap_leaves_room_in_the_pool(connections: int, conversations: int) -> None:
+    from app.inbox.service import Inbox
+
+    assert Inbox.max_concurrent_for(connections) == conversations
+
+
+def test_conversations_beyond_the_cap_wait_instead_of_failing(settings, whatsapp) -> None:
+    import threading
+    import time
+
+    from app.container import build_container
+    from app.db import Database
+    from app.llm.client import AssistantTurn
+
+    class SlowModel:
+        """An LLM that thinks for a while and records how many turns overlap."""
+
+        def __init__(self) -> None:
+            self.running = 0
+            self.peak = 0
+            self._lock = threading.Lock()
+
+        def chat(self, messages, tools) -> AssistantTurn:
+            with self._lock:
+                self.running += 1
+                self.peak = max(self.peak, self.running)
+            time.sleep(0.2)
+            with self._lock:
+                self.running -= 1
+            return AssistantTurn(content="Hi! What do you need?")
+
+    model = SlowModel()
+    db = Database(settings.database_url, pool_size=2, max_overflow=2)  # room for 1
+    container = build_container(settings, db=db, whatsapp=whatsapp, chat_model=model)
+    assert container.inbox.max_concurrent == 1
+
+    senders = [f"3360000000{i}" for i in range(4)]
+    ids = [
+        container.inbox.record(
+            parse_incoming_messages(text_payload("hello", f"wamid.c{i}", sender=sender))
+        )[0]
+        for i, sender in enumerate(senders)
+    ]
+    threads = [threading.Thread(target=container.inbox.process, args=(i,)) for i in ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert model.peak == 1
+    assert sorted(to for to, _ in whatsapp.sent) == senders
+    with db.session() as s:
+        assert {s.get(InboundMessage, i).status for i in ids} == {InboundStatus.DONE}

@@ -71,6 +71,17 @@ def test_yes_after_a_quote_confirms_it(make_client, whatsapp, db) -> None:
     assert reservations(db) == 1
 
 
+def test_thanks_after_a_quote_is_not_an_order(make_client, whatsapp, db) -> None:
+    client, _ = make_client(quoted_then("thanks", [say("You're welcome!")]))
+    post_signed(client, text_payload(PIECES_REQUEST, "w1"))
+    post_signed(client, text_payload("thanks", "w2"))
+
+    assert replies(whatsapp)[-1] == "You're welcome!"
+    assert reservations(db) == 0
+    with db.session() as s:
+        assert s.scalars(select(Quote)).one().status == QuoteStatus.ACTIVE
+
+
 def test_yes_to_a_question_is_not_a_confirmation(make_client, whatsapp, db) -> None:
     client, _ = make_client(
         ScriptedChatModel(

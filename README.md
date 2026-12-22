@@ -17,6 +17,27 @@ Twilio Sandbox is enough for the demo), any OpenAI-compatible LLM (Ollama with
 `qwen2.5:7b` during development, or OpenAI with an API key), faster-whisper for
 voice notes, Cloud Run.
 
+**The demo needs no paid account or API key** (agreed with the team for this
+exercise):
+
+| Need | Free option used |
+|---|---|
+| WhatsApp | Twilio's free trial and its WhatsApp Sandbox: [steps](#demo-on-real-whatsapp-with-a-free-twilio-account) |
+| LLM | [Ollama](https://ollama.com) with `qwen2.5:7b`, on the demo machine. The default; no key |
+| Speech to text | faster-whisper, on the demo machine. No key |
+| Lab results and prescriptions | dummy PDFs in [samples/](samples/) |
+
+OpenAI and Meta's Cloud API work too, with configuration only, but need paid
+or verified accounts.
+
+> **Which WhatsApp path is proven.** **Meta's Cloud API** is the path tested
+> end to end on real WhatsApp (the brief's text scenario, from a phone). The
+> **Twilio Sandbox** is the free option: covered by 11 automated tests and a
+> credentials check against a real Twilio account, but **not yet run end to
+> end**, because Twilio only lets the Sandbox forward messages to a server
+> from its legacy Console, which some new accounts cannot open (details in
+> [the Twilio steps](#demo-on-real-whatsapp-with-a-free-twilio-account), step 2).
+
 ## Where each deliverable is
 
 | Deliverable | Location |
@@ -29,7 +50,7 @@ voice notes, Cloud Run.
 | CI/CD pipeline (GitHub Actions) | [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | Container image | [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
 | Database migrations | [migrations/](migrations/) |
-| Tests (119) | [tests/](tests/), Terraform tests in [infra/tests/](infra/tests/) |
+| Tests (140) | [tests/](tests/), Terraform tests in [infra/tests/](infra/tests/) |
 | LLM evaluation against the real model | [scripts/eval_agent.py](scripts/eval_agent.py) |
 | WhatsApp simulator, demo reset, lab-result review, Meta setup check, recovery sweep, prescription hash | [scripts/](scripts/) |
 
@@ -103,7 +124,9 @@ right answer:
   voice transcripts such as "quote two") are matched by fixed rules
   ([app/piolet/intents.py](app/piolet/intents.py)). Placing or dropping an
   order is never left to a model's interpretation. A plain "yes", "ok",
-  "oui d'accord" or 👍 confirms too, but only when the last message the
+  "oui d'accord" or 👍 (with or without "please"/"merci") confirms too; "thanks",
+  "merci", "great" or "perfect" alone do not, since thanking for a quote is
+  not ordering. It only counts when the last message the
   customer received was the quote asking to confirm; after a question such as
   "large-format or compact?", "yes" is just an answer. A negation stops a
   command only when it governs it: "don't confirm" does nothing, "No, cancel
@@ -203,11 +226,14 @@ after a retention period (90 days by default).
 Prerequisites: [uv](https://docs.astral.sh/uv/), and for the assistant an
 OpenAI-compatible LLM:
 
-* **Ollama** (free, local, no key): `ollama pull qwen2.5:7b`. This is the default
-  in `.env.example`.
-* **OpenAI** (API key): in `.env` set `LLM_BASE_URL=https://api.openai.com/v1`,
-  `LLM_MODEL=gpt-4o-mini` and `LLM_API_KEY=sk-...`. No code change; the agent
-  only uses standard chat completions with tool calls.
+* **Ollama** (free, local, no key; used for the demo): install
+  [Ollama](https://ollama.com), then `ollama pull qwen2.5:7b`. This is the
+  default in `.env.example`, so there is nothing to configure. About 5 GB;
+  a GPU makes replies faster but is not required.
+* **OpenAI** (optional, paid API key): in `.env` set
+  `LLM_BASE_URL=https://api.openai.com/v1`, `LLM_MODEL=gpt-4o-mini` and
+  `LLM_API_KEY=sk-...`. No code change; the agent only uses standard chat
+  completions with tool calls.
 
 ```bash
 uv sync --extra speech           # speech is optional; without it, voice notes get "please type"
@@ -229,96 +255,13 @@ Production-like, with Postgres and the migration job:
 `APP_PORT=8001 docker compose up --build`, then pass
 `--url http://localhost:8001` to the simulator.
 
-## Commands actually run, and their results
+## Demo on real WhatsApp with a free Twilio account
 
-All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
-`qwen2.5:7b` on an RTX 5050 laptop.
-
-### On this version (after the review fixes)
-
-| Command | Result |
-|---|---|
-| `uv run ruff check .` · `uv run ruff format --check .` | clean |
-| `uv run mypy app` (strict) | no issues, 39 files |
-| `uv run pytest --cov=app` | 119 passed, 90% coverage |
-| The delivery, conversation, PIOLET, doctor and order tests on **Postgres 17** (SQLite fixtures swapped for a Postgres URL) | 52 passed |
-| Two `SenderLocks` on separate engines against Postgres 17 (two instances) | same sender: second try-lock refused, blocking waiter runs only after release; other sender: not blocked |
-| `alembic upgrade head` · `check` · `downgrade base` · `upgrade head`, on SQLite and on Postgres 17 | applied (0001 → 0002), no drift, reversible |
-| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **36/36**: the 9 earlier cases, plus "the compact one" after an area (5 boards, €44.50), a plain "Yes" confirming, "a large quantity of standard boards" |
-| `scripts/simulate.py` against the running server (console transport): brief scenario; "5 standard boards" then "Yes" | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!"; "Yes" → "Your order is confirmed!" |
-| `scripts/simulate.py --doctor`: right patient, same result again, someone else's result, unknown number | prescription sent once · "already sent" · held · held |
-| `docker build .` then the CI smoke test (`docker run` + `GET /health`, recovery sweep on) | 200, no errors from the sweep |
-| Trivy on the image (`--severity HIGH,CRITICAL --ignore-unfixed`) | nothing found |
-| `pip-audit` on the exported locked runtime dependencies | no known vulnerabilities |
-| `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 2 test runs passed |
-| `actionlint` on `.github/workflows/ci.yml` | clean, including shellcheck |
-
-### On the previous version
-
-Not re-run since the review fixes. The fixes touch the code behind these
-rows: the confirmation rules, the outbox and the Terraform layout.
-
-| Command | Result |
-|---|---|
-| `docker compose up --build` then the simulator against it | both exercises work on Postgres 17; first voice note answered in 6.6 s |
-| `gitleaks dir` on every committed folder | no leaks |
-| The CI workflow on GitHub, triggered by the first push to `main` | all six checks and the image build (with its smoke test) passed; deploy skipped because no GCP project is configured. See the repository's *Actions* tab. |
-| **Real WhatsApp, exercise 1:** Meta test number, server on this laptop behind `cloudflared`, messages typed on a real phone | "I need seven square metres of standard boards" → Quote 1, 3 × STD, €27.60 → "No, actually, five large-format moisture-resistant boards" → "Quote 2 • Replaces quote 1. … 5 pieces at €14.80 each. Total to pay: €74.00. To order, write or say "I confirm quote 2." …" → "I confirm quote 2" → "Your order is confirmed!" with reservation number |
-| **Real WhatsApp, voice note** from the same phone | downloaded from Meta, transcribed as "No, actually 5 large format moisture resistant boards.", correct quote built. The reply was refused by Meta (see below), not by the service |
-| Real WhatsApp webhook checks | Meta's subscription check answered; Meta's signed test event accepted; an unsigned POST got 401 and a wrong verify token 403 through the public tunnel |
-| `scripts/check_whatsapp.py --waba <id>` | token, Phone number ID, sending status and app subscription read back from Meta |
-
-Sample data: the lab results and prescriptions in [samples/](samples/) are
-**fictitious**, generated by [scripts/make_sample_pdfs.py](scripts/make_sample_pdfs.py),
-because the samples supplied with the test were not available when this was
-built. The voice notes in [samples/voice/](samples/voice/) were made with
-Windows text-to-speech.
-
-## Steps proposed but not run
-
-* **The Twilio Sandbox from a real phone.** The Twilio transport is covered by
-  11 automated tests (signature checked against Twilio's own library,
-  parsing, the doctor flow end to end, signed document links, the requests
-  sent to Twilio's API). Against a real Twilio trial account, the
-  credentials check passed (`check_whatsapp.py`), the server answered through
-  the public tunnel and rejected unsigned requests, and the phone joined the
-  new Console's guided trial. The webhook could not be pointed at the service
-  because that account had no access to the legacy Console's Sandbox
-  settings (see the Twilio steps below), so no message went through Twilio
-  end to end.
-* **Exercise 2 on real WhatsApp.** Tested with the simulator, locally and in
-  Docker, but not from a phone. It runs on the same WhatsApp layer as
-  exercise 1, which was tested on real WhatsApp (above); the steps are below.
-* **Voice-note reply on real WhatsApp.** After the text scenario had
-  completed, Meta started refusing every send from the new business account
-  with `(#131005) Access denied`. Meta's own account status
-  (`check_whatsapp.py`) gave the reason: no payment method on the WhatsApp
-  account, and the business not yet verified. This is an account setting on
-  Meta's side, not a code change; adding a payment method in WhatsApp Manager
-  is the next step. The service did the right thing: it logged the refusal
-  as a permanent error, marked the reply as failed and did not retry in a
-  loop.
-* **`terraform plan` / `apply` against a real project** and the **deploy
-  job**: need a GCP project. `terraform test` applies the configuration to a
-  mocked provider only, which checks the wiring but not Google's API-side
-  rules. The Workload Identity Federation pool and deploy account are now in
-  [infra/main.tf](infra/main.tf); `terraform output
-  github_repository_variables` gives the repository variables the deploy job
-  needs. Until `GCP_PROJECT_ID` is set, the deploy job is skipped and
-  everything else runs.
-* **The no-traffic deploy job on GitHub**: skipped until a GCP project is
-  configured. The other new CI jobs (dependency audit, `terraform test`,
-  coverage gate, Trivy) passed on GitHub's runners on pull request #1.
-* **The provided sample lab results and prescriptions.** Still not available
-  here, so exercise 2 is tested with the fictitious samples. If the provided
-  lab results are scans (no text layer), every one will be held for the
-  practice unless `require_name_in_lab_result: false` or OCR is added.
-
-### Connecting WhatsApp through the free Twilio Sandbox
-
-The quickest way to put both exercises on real WhatsApp: a free Twilio trial
-account, no Meta business account, no business verification, no payment
-method. The Sandbox is a shared Twilio number that each tester joins once.
+The way to put both exercises on real WhatsApp for this exercise: a free
+Twilio trial account, no Meta business account, no business verification, no
+payment method. The Sandbox is a shared Twilio number that each tester joins
+once. The LLM is the local Ollama model (see [Running it](#running-it)), so
+no other account is needed.
 
 1. Sign up at [twilio.com/try-twilio](https://www.twilio.com/try-twilio)
    (free trial; it asks to verify an email and a phone number).
@@ -336,21 +279,33 @@ method. The Sandbox is a shared Twilio number that each tester joins once.
    created in the new Console may not reach the legacy Sandbox page at all;
    then use a Twilio account that has the legacy Console, or Meta.
 3. Console home › *Account info*: copy the **Account SID** and **Auth Token**.
-4. Start the server and a tunnel (as for Meta, step 6 below). In `.env`:
+4. Expose the service. Twilio must reach it over HTTPS; a free tunnel is
+   enough: `cloudflared tunnel --url http://localhost:8000` (or
+   `ngrok http 8000`) prints a `https://…` address.
+5. In `.env`, with the tunnel address and the Sandbox number from step 2:
    ```
    WHATSAPP_TRANSPORT=twilio
    TWILIO_ACCOUNT_SID=AC...
    TWILIO_AUTH_TOKEN=...
    PUBLIC_BASE_URL=https://<tunnel>
-   PIOLET_PHONE_NUMBER_ID=+14155238886   # the Sandbox number shown in step 2; or DOCTOR_PHONE_NUMBER_ID
-   DOCTOR_PHONE_NUMBER_ID=
+   # The Sandbox is one number, so it serves one exercise at a time:
+   PIOLET_PHONE_NUMBER_ID=+14155238886   # exercise 1
+   DOCTOR_PHONE_NUMBER_ID=               # exercise 2: move the number here instead
    ```
+   For exercise 2, also put your own phone number on one entry of
+   [config/prescriptions.yaml](config/prescriptions.yaml) (the name on that
+   entry must appear in the lab result you send, e.g. Jean Dupont with
+   `samples/lab_results/lab-jean-dupont.pdf`).
    `uv run python scripts/check_whatsapp.py` checks the credentials and
-   prints the webhook URL.
-5. Same legacy page, *Sandbox settings › Sandbox configuration*:
+   prints the webhook URL. Then start the server:
+   `uv run uvicorn --factory app.main:app_factory --port 8000`.
+6. Same legacy page, *Sandbox settings › Sandbox configuration*:
    **When a message comes in** = `https://<tunnel>/twilio/webhook`, method
    **POST**. Save.
-6. Message the Sandbox number from the phone that joined.
+7. Message the Sandbox number from the phone that joined: the brief's
+   messages for exercise 1 (typed or as voice notes), or a lab-result PDF
+   for exercise 2. A free tunnel's address changes on each start: update
+   `PUBLIC_BASE_URL` and the Sandbox setting each time.
 
 How it differs from Meta, and what the code does about it
 ([app/whatsapp/twilio.py](app/whatsapp/twilio.py)):
@@ -370,9 +325,12 @@ have a daily message cap. For production, a Twilio WhatsApp sender (a
 registered business number) uses the same code with that number in
 `PIOLET_PHONE_NUMBER_ID`.
 
-### Connecting real WhatsApp numbers (Meta Cloud API)
+### Alternative: Meta's WhatsApp Cloud API
 
-These are the steps that were followed for the real-WhatsApp test above
+Needs a Meta business account; sending stopped once Meta asked for a
+payment method and business verification (see *Steps proposed but not run*).
+These are the steps that were followed for the real-WhatsApp test listed in
+*Commands actually run*
 (Meta dashboard as of December 2026; Meta renames these pages often).
 
 1. At [developers.facebook.com](https://developers.facebook.com), *Create app*
@@ -424,6 +382,89 @@ method; no business verification) and the fix Meta suggests.
 The access token from the API Setup page expires after 24 hours; for anything
 longer, create a System User token in Business Manager.
 
+## Commands actually run, and their results
+
+All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
+`qwen2.5:7b` on an RTX 5050 laptop.
+
+### On this version (after the review fixes)
+
+| Command | Result |
+|---|---|
+| `uv run ruff check .` · `uv run ruff format --check .` | clean |
+| `uv run mypy app` (strict) | no issues, 39 files |
+| `uv run pytest --cov=app` | 140 passed, 89.5% coverage |
+| The delivery, conversation, PIOLET, doctor and order tests on **Postgres 17** (SQLite fixtures swapped for a Postgres URL) | 58 passed |
+| Two `SenderLocks` on separate engines against Postgres 17 (two instances) | same sender: second try-lock refused, blocking waiter runs only after release; other sender: not blocked |
+| `alembic upgrade head` · `check` · `downgrade base` · `upgrade head`, on SQLite and on Postgres 17 | applied (0001 → 0002), no drift, reversible |
+| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **39/39**: the 9 earlier cases, plus "the compact one" after an area (5 boards, €44.50), a plain "Yes" confirming, "thanks" after a quote confirming nothing, "a large quantity of standard boards" |
+| `scripts/simulate.py` against the running server (console transport): brief scenario; "5 standard boards" then "Yes" | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!"; "Yes" → "Your order is confirmed!" |
+| `scripts/simulate.py --doctor`: right patient, same result again, someone else's result, unknown number | prescription sent once · "already sent" · held · held |
+| `docker build .` then the CI smoke test (`docker run` + `GET /health`, recovery sweep on) | 200, no errors from the sweep |
+| Trivy on the image (`--severity HIGH,CRITICAL --ignore-unfixed`) | nothing found |
+| `pip-audit` on the exported locked runtime dependencies | no known vulnerabilities |
+| `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 4 test runs passed, including a plan refused for exceeding the database's connections |
+| 6 conversations at once, slow LLM, a pool of 4 connections, Postgres 17 | without the concurrency cap: `QueuePool limit … timed out`, messages failed or stuck; with it: all 6 answered, in turn |
+| `actionlint` on `.github/workflows/ci.yml` | clean, including shellcheck |
+
+### On the previous version
+
+Not re-run since the review fixes. The fixes touch the code behind these
+rows: the confirmation rules, the outbox and the Terraform layout.
+
+| Command | Result |
+|---|---|
+| `docker compose up --build` then the simulator against it | both exercises work on Postgres 17; first voice note answered in 6.6 s |
+| `gitleaks dir` on every committed folder | no leaks |
+| The CI workflow on GitHub, triggered by the first push to `main` | all six checks and the image build (with its smoke test) passed; deploy skipped because no GCP project is configured. See the repository's *Actions* tab. |
+| **Real WhatsApp, exercise 1:** Meta test number, server on this laptop behind `cloudflared`, messages typed on a real phone | "I need seven square metres of standard boards" → Quote 1, 3 × STD, €27.60 → "No, actually, five large-format moisture-resistant boards" → "Quote 2 • Replaces quote 1. … 5 pieces at €14.80 each. Total to pay: €74.00. To order, write or say "I confirm quote 2." …" → "I confirm quote 2" → "Your order is confirmed!" with reservation number |
+| **Real WhatsApp, voice note** from the same phone | downloaded from Meta, transcribed as "No, actually 5 large format moisture resistant boards.", correct quote built. The reply was refused by Meta (see below), not by the service |
+| Real WhatsApp webhook checks | Meta's subscription check answered; Meta's signed test event accepted; an unsigned POST got 401 and a wrong verify token 403 through the public tunnel |
+| `scripts/check_whatsapp.py --waba <id>` | token, Phone number ID, sending status and app subscription read back from Meta |
+
+Sample data: the lab results and prescriptions in [samples/](samples/) are
+**dummy PDFs** with fictitious patients, generated by
+[scripts/make_sample_pdfs.py](scripts/make_sample_pdfs.py), used in place of
+the test's sample files as agreed with the team. The voice notes in [samples/voice/](samples/voice/) were made with
+Windows text-to-speech.
+
+## Steps proposed but not run
+
+* **The Twilio Sandbox from a real phone.** The Twilio transport is covered by
+  11 automated tests (signature checked against Twilio's own library,
+  parsing, the doctor flow end to end, signed document links, the requests
+  sent to Twilio's API). Against a real Twilio trial account, the
+  credentials check passed (`check_whatsapp.py`), the server answered through
+  the public tunnel and rejected unsigned requests, and the phone joined the
+  new Console's guided trial. The webhook could not be pointed at the service
+  because that account had no access to the legacy Console's Sandbox
+  settings (see the Twilio steps above), so no message went through Twilio
+  end to end.
+* **Exercise 2 on real WhatsApp.** Tested with the simulator, locally and in
+  Docker, but not from a phone. It runs on the same WhatsApp layer as
+  exercise 1, which was tested on real WhatsApp (above); the Twilio steps
+  above cover it.
+* **Voice-note reply on real WhatsApp.** After the text scenario had
+  completed, Meta started refusing every send from the new business account
+  with `(#131005) Access denied`. Meta's own account status
+  (`check_whatsapp.py`) gave the reason: no payment method on the WhatsApp
+  account, and the business not yet verified. This is an account setting on
+  Meta's side, not a code change; adding a payment method in WhatsApp Manager
+  is the next step. The service did the right thing: it logged the refusal
+  as a permanent error, marked the reply as failed and did not retry in a
+  loop.
+* **`terraform plan` / `apply` against a real project** and the **deploy
+  job**: need a GCP project. `terraform test` applies the configuration to a
+  mocked provider only, which checks the wiring but not Google's API-side
+  rules. The Workload Identity Federation pool and deploy account are now in
+  [infra/main.tf](infra/main.tf); `terraform output
+  github_repository_variables` gives the repository variables the deploy job
+  needs. Until `GCP_PROJECT_ID` is set, the deploy job is skipped and
+  everything else runs.
+* **The no-traffic deploy job on GitHub**: skipped until a GCP project is
+  configured. The other new CI jobs (dependency audit, `terraform test`,
+  coverage gate, Trivy) passed on GitHub's runners on pull request #1.
+
 ## Deploying to Google Cloud (proposed)
 
 [infra/main.tf](infra/main.tf) deploys the same image as **two separate
@@ -431,8 +472,12 @@ services**, `whatsapp-agents-piolet` and `whatsapp-agents-doctor`, so the
 sales bot (which calls an LLM) and the medical-data service share no
 identity, secret, database or bucket. Per assistant:
 * a Cloud Run service with its own service account, 1 to `max_instances`
-  instances (3 by default; per-sender ordering is a Postgres lock, so more
-  than one instance is safe);
+  instances (1 by default). Per-sender ordering is a Postgres lock, so more
+  instances are safe; the limit is database connections: every instance
+  may open `db_connections_per_instance` (10), and Terraform refuses a plan
+  where services x instances x that exceeds the tier's `max_connections`
+  (25 on the demo `db-f1-micro`) minus 5. Raise `db_tier` and
+  `db_max_connections` to allow more instances;
 * Secret Manager secrets that only that account can read (the doctor's
   service gets no LLM key);
 * its own database on a shared Cloud SQL Postgres instance, reached through
@@ -508,6 +553,16 @@ Every third-party action is pinned to a commit SHA.
 * A newer push to a branch cancels the older run; runs on `main` queue instead.
 
 ## Known limits and next steps
+
+* **Concurrent conversations per instance.** A conversation in progress holds
+  up to two database connections on Postgres: its sender lock, held while the
+  LLM thinks, and a short unit of work. Each instance therefore runs
+  `(DB_POOL_SIZE + DB_MAX_OVERFLOW - 2) / 2` conversations at once (9 with
+  the defaults of 10 + 10; 4 with the 10 connections set on Cloud Run) and
+  queues the rest, so a burst slows replies instead of failing them. More
+  throughput means more instances and a bigger database tier. A lock that
+  does not hold a connection (a lease row with an expiry) would remove the
+  first of the two connections.
 
 * **Settings are edited by whoever runs the service, not by the doctor.**
   The prescriptions are a YAML file plus PDFs in a bucket, and the doctor's

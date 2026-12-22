@@ -74,7 +74,11 @@ def build_container(
     chat_model: ChatModel | None = None,
     transcriber: Transcriber | None = None,
 ) -> Container:
-    db = db or Database(settings.database_url)
+    db = db or Database(
+        settings.database_url,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+    )
     if settings.database_url.startswith("sqlite"):
         db.create_all()
     with db.session() as session:

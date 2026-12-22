@@ -115,6 +115,15 @@ CASES = [
             ("Yes", confirmed),
         ],
     ),
+    # Thanking for a quote is not an order: nothing is confirmed, and the
+    # model's reply must not claim otherwise.
+    Case(
+        "thanks_is_not_an_order",
+        [
+            ("5 standard boards please", has_total("46.00")),
+            ("thanks", lambda reply: not confirmed(reply) and "Reservation" not in reply),
+        ],
+    ),
     # "large" here is about the quantity, not the large-format board.
     Case(
         "large_quantity_of_standard",
