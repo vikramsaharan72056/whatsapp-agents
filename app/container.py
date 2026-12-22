@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 
 from app.config import Settings, WhatsAppTransport
 from app.db import Database
@@ -93,7 +94,16 @@ def build_container(
     handlers: dict[Route, RouteHandler] = {}
     if settings.piolet_phone_number_id:
         routes[route_key(settings.piolet_phone_number_id)] = Route.PIOLET
-        handlers[Route.PIOLET] = PioletAssistant(agent, whatsapp, transcriber)
+        handlers[Route.PIOLET] = PioletAssistant(
+            agent,
+            whatsapp,
+            transcriber,
+            quote_valid_for=(
+                timedelta(hours=settings.piolet_quote_valid_hours)
+                if settings.piolet_quote_valid_hours
+                else None
+            ),
+        )
     if settings.doctor_phone_number_id:
         routes[route_key(settings.doctor_phone_number_id)] = Route.DOCTOR
         handlers[Route.DOCTOR] = DoctorAssistant(
@@ -112,6 +122,8 @@ def build_container(
             Route.PIOLET: piolet_messages.ERROR_MESSAGE,
             Route.DOCTOR: doctor_assistant.ERROR_MESSAGE,
         },
+        stale_after=timedelta(seconds=settings.recovery_stale_after_seconds),
+        max_attempts=settings.recovery_max_attempts,
     )
     return Container(
         settings=settings, db=db, whatsapp=whatsapp, inbox=inbox, media_links=media_links

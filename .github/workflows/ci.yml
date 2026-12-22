@@ -1,21 +1,26 @@
 # CI/CD for whatsapp-agents.
 #
 # Events
-#   pull_request -> main    all checks (no deploy)
-#   push         -> main    all checks, then build, push and deploy to Cloud Run
+#   pull_request -> main    all checks and the image build (no deploy)
+#   push         -> main    all checks, then build, scan, push and deploy to Cloud Run
 #   workflow_dispatch       all checks; deploy only when run on main
 #
 # Jobs and dependencies
 #   lint ─────────────┐
 #   typecheck ────────┤
 #   test ─────────────┤
-#   migrations-pg ────┼──> image ──> deploy (main only, GCP configured)
+#   migrations-pg ────┼──> image (build, smoke test, vulnerability scan) ──> deploy
+#   dependency-audit ─┤                                         (main only, GCP configured)
 #   secret-scan ──────┤
 #   terraform ────────┘
 #
 # The checks run in parallel; any failure stops the image build, and so the
-# deploy. Deploy also needs the repository variable GCP_PROJECT_ID: until GCP
-# is set up, pushes to main run every check and skip the deploy.
+# deploy. Deploy also needs the repository variable GCP_PROJECT_ID (and the
+# others printed by `terraform output github_repository_variables`): until
+# GCP is set up, pushes to main run every check and skip the deploy.
+#
+# Every third-party action is pinned to a full commit SHA (tag in the comment):
+# a moved tag cannot change what runs with this repository's permissions.
 
 name: CI
 
@@ -44,8 +49,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -58,8 +63,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -71,14 +76,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
       - run: uv sync --locked
       # The LLM is scripted in tests; no model, network or API key is needed.
-      - run: uv run pytest -q
+      # Coverage below 85% fails the job (90% when this gate was set).
+      - run: uv run pytest -q --cov=app --cov-report=term --cov-fail-under=85
 
   migrations-pg:
     name: Migrations on Postgres
@@ -98,8 +104,8 @@ jobs:
     env:
       DATABASE_URL: postgresql+psycopg://ci:ci@localhost:5432/ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: ${{ env.UV_VERSION }}
           enable-cache: true
@@ -111,12 +117,29 @@ jobs:
       - run: uv run alembic downgrade base
       - run: uv run alembic upgrade head
 
+  dependency-audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      # The exact versions the image installs (runtime + both extras), checked
+      # against the Python advisory databases. Fails on any known vulnerability.
+      - run: |
+          uv export --locked --no-dev --extra postgres --extra speech \
+            --format requirements-txt -o /tmp/requirements.txt
+          uvx --from pip-audit==2.10.1 pip-audit -r /tmp/requirements.txt \
+            --disable-pip --progress-spinner off
+
   secret-scan:
     name: Secret scan
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # scan every commit, not only the last one
       - name: gitleaks
@@ -132,22 +155,25 @@ jobs:
       run:
         working-directory: infra
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: "1.17.3"
       - run: terraform fmt -check -recursive
       - run: terraform init -backend=false -input=false
       - run: terraform validate
+      # Applies to a mocked provider (infra/tests): checks which resources
+      # exist per assistant and who may read what. No project, no credentials.
+      - run: terraform test
 
   image:
-    name: Build image
-    needs: [lint, typecheck, test, migrations-pg, secret-scan, terraform]
+    name: Build, smoke test and scan the image
+    needs: [lint, typecheck, test, migrations-pg, dependency-audit, secret-scan, terraform]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build
         run: |
           docker buildx build \
@@ -160,10 +186,20 @@ jobs:
           docker load -i /tmp/image.tar
           docker run -d --name smoke -p 8080:8080 \
             -e DATABASE_URL=sqlite:////tmp/smoke.db -e PIOLET_PHONE_NUMBER_ID=smoke \
+            -e RECOVERY_INTERVAL_SECONDS=0 \
             whatsapp-agents:${{ github.sha }}
           for _ in $(seq 1 30); do curl -fsS localhost:8080/health && exit 0; sleep 2; done
           docker logs smoke; exit 1
-      - uses: actions/upload-artifact@v4
+      # OS packages and Python packages in the image. Fails on a HIGH or
+      # CRITICAL vulnerability that has a fixed version available.
+      - name: Vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          input: /tmp/image.tar
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name != 'pull_request'
         with:
           name: image
@@ -175,39 +211,57 @@ jobs:
     needs: [image]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.GCP_PROJECT_ID != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: production # add required reviewers in the repo settings to gate deploys
     permissions:
       contents: read
       id-token: write # Workload Identity Federation: no long-lived key in GitHub
     env:
       REGION: ${{ vars.GCP_REGION }}
-      SERVICE: whatsapp-agents
+      PREFIX: whatsapp-agents
+      # Which assistants this project runs (Terraform var.assistants).
+      ASSISTANTS: ${{ vars.DEPLOY_ASSISTANTS || 'piolet doctor' }}
       IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/apps/whatsapp-agents:${{ github.sha }}
+      TAG: sha-${{ github.sha }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: image
           path: /tmp
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
       - name: Push image
         run: |
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           docker load -i /tmp/image.tar
           docker tag "whatsapp-agents:${{ github.sha }}" "$IMAGE"
           docker push "$IMAGE"
+      # Migrations are additive (expand first, remove in a later release), so
+      # the revision still serving keeps working against the new schema.
       - name: Run migrations (stops the deploy if they fail)
         run: |
-          gcloud run jobs update "$SERVICE-migrate" --region "$REGION" --image "$IMAGE"
-          gcloud run jobs execute "$SERVICE-migrate" --region "$REGION" --wait
-      - name: Deploy the new revision
-        run: gcloud run deploy "$SERVICE" --region "$REGION" --image "$IMAGE"
-      - name: Smoke test
+          for app in $ASSISTANTS; do
+            gcloud run jobs update "$PREFIX-$app-migrate" --region "$REGION" --image "$IMAGE"
+            gcloud run jobs execute "$PREFIX-$app-migrate" --region "$REGION" --wait
+          done
+      # The new revision gets no traffic until its own URL passes the smoke
+      # test; if it fails, customers never reach it and the run fails.
+      - name: Deploy without traffic and smoke test the new revision
         run: |
-          URL=$(gcloud run services describe "$SERVICE" --region "$REGION" --format 'value(status.url)')
-          curl -fsS "$URL/health"
-          curl -fsS "$URL/version" | grep -q "${{ github.sha }}"
+          TAG="${TAG:0:15}"
+          for app in $ASSISTANTS; do
+            gcloud run deploy "$PREFIX-$app" --region "$REGION" --image "$IMAGE" \
+              --no-traffic --tag "$TAG"
+            URL=$(gcloud run services describe "$PREFIX-$app" --region "$REGION" --format json \
+              | jq -r --arg tag "$TAG" '.status.traffic[] | select(.tag == $tag) | .url')
+            curl -fsS --retry 5 --retry-all-errors "$URL/health"
+            curl -fsS "$URL/version" | grep -q "${{ github.sha }}"
+          done
+      - name: Move traffic to the new revisions
+        run: |
+          for app in $ASSISTANTS; do
+            gcloud run services update-traffic "$PREFIX-$app" --region "$REGION" --to-latest
+          done

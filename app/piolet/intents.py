@@ -2,8 +2,9 @@
 
 Confirming and cancelling are not left to the LLM: a misread here would place
 or drop an order. The rules cover typed text and voice transcripts
-("I confirm quote two."), in English and French. Anything else goes to the
-agent.
+("I confirm quote two."), in English and French, and plain agreement ("yes",
+"ok", "oui", 👍) when the customer has just been shown a quote. Anything else
+goes to the agent, which cannot confirm or cancel.
 """
 
 from __future__ import annotations
@@ -46,10 +47,25 @@ _QUOTE_NUMBER = re.compile(
 )
 _CONFIRM_NUMBER = re.compile(r"\b(?:confirm|confirme|valide)\s+" + _NUMBER + r"\b")
 _CANCEL = re.compile(r"\b(cancel|cancelled|annule|annuler|annulez)\b")
-_NEGATION = re.compile(r"\b(don t|do not|dont|not|ne|pas|never)\b")
+# A negation only counts when it governs the command verb: "don't confirm",
+# "je ne confirme pas". "No, cancel it, I don't need it" is still a cancel.
+_NEGATION = re.compile(r"\b(don t|do not|dont|not|ne|n|pas|never|jamais)\b")
+_NEGATION_WINDOW = 3
+
+# Plain agreement ("yes", "ok go ahead", "oui d'accord", 👍). It confirms only
+# when the last thing the customer was shown is a quote to confirm; anywhere
+# else "yes" is just an answer and goes to the agent.
+_AFFIRM = re.compile(
+    r"(?:\s*\b(?:yes|yeah|yep|yup|ok|okay|k|sure|go ahead|go for it|do it|deal|agreed|"
+    r"sounds good|that s fine|fine|perfect|great|good|please|thanks|thank you|"
+    r"oui|ouais|d accord|ok d accord|c est bon|vas y|allez y|parfait|super|"
+    r"merci|s il vous plait|svp|stp)\b)+\s*"
+)
+_AFFIRM_EMOJI = frozenset("👍👌✅")
+_EMOJI_NOISE = frozenset("🏻🏼🏽🏾🏿\ufe0f !.")
 
 # Longer messages are requests, not commands ("cancel that and send me ...").
-_MAX_COMMAND_WORDS = 8
+_MAX_COMMAND_WORDS = 10
 
 
 @dataclass(frozen=True)
@@ -77,15 +93,37 @@ def _to_int(token: str) -> int:
     return int(token) if token.isdigit() else _NUMBER_WORDS[token]
 
 
-def detect_intent(text: str) -> Intent | None:
+def _negated(normalized: str, verb: re.Match[str]) -> bool:
+    before = normalized[: verb.start()].split()[-_NEGATION_WINDOW:]
+    after = normalized[verb.end() :].split()[:2]
+    if _NEGATION.search(" ".join(before)):
+        return True
+    return "pas" in after or "jamais" in after  # "je confirme pas"
+
+
+def is_affirmation(text: str) -> bool:
+    stripped = text.strip()
+    if stripped and all(ch in _AFFIRM_EMOJI or ch in _EMOJI_NOISE for ch in stripped):
+        return any(ch in _AFFIRM_EMOJI for ch in stripped)
+    normalized = normalize(text)
+    return bool(normalized) and _AFFIRM.fullmatch(normalized) is not None
+
+
+def detect_intent(text: str, *, awaiting_confirmation: bool = False) -> Intent | None:
+    """``awaiting_confirmation``: the last message the customer received asked
+    them to confirm the open quote, so a plain "yes" confirms it."""
+    if awaiting_confirmation and is_affirmation(text):
+        return ConfirmIntent(None)
     normalized = normalize(text)
     if not normalized or len(normalized.split()) > _MAX_COMMAND_WORDS:
         return None
-    if _NEGATION.search(normalized):
-        return None
-    if _CONFIRM.search(normalized):
+    confirm = _CONFIRM.search(normalized)
+    if confirm:
+        if _negated(normalized, confirm):
+            return None
         match = _QUOTE_NUMBER.search(normalized) or _CONFIRM_NUMBER.search(normalized)
         return ConfirmIntent(_to_int(match.group(1)) if match else None)
-    if _CANCEL.search(normalized):
+    cancel = _CANCEL.search(normalized)
+    if cancel and not _negated(normalized, cancel):
         return CancelIntent()
     return None

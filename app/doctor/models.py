@@ -2,7 +2,9 @@
 
 ``PrescriptionDelivery.prescription_id`` is unique: a prescription is sent
 once, whatever happens afterwards (the patient sends a second lab result, the
-webhook is redelivered, processing is retried).
+webhook is redelivered, processing is retried). Whether it actually went
+through is the status of its outbound row (``outbound_key``): a failed send
+is retried when the patient asks again, never reported as sent.
 """
 
 from __future__ import annotations
@@ -23,6 +25,9 @@ class LabResultStatus(StrEnum):
     NAME_MISMATCH = "name_mismatch"  # the lab result names someone else
     UNREADABLE = "unreadable"  # no text to check the name against
     AMBIGUOUS = "ambiguous"  # several approved prescriptions fit
+    # The prescription was sent before but WhatsApp's answer was lost: the
+    # patient may or may not have it. Not resent automatically.
+    DELIVERY_UNKNOWN = "delivery_unknown"
     NOT_A_PDF = "not_a_pdf"
 
 
@@ -33,6 +38,7 @@ NEEDS_REVIEW = frozenset(
         LabResultStatus.NAME_MISMATCH,
         LabResultStatus.UNREADABLE,
         LabResultStatus.AMBIGUOUS,
+        LabResultStatus.DELIVERY_UNKNOWN,
     }
 )
 

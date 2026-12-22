@@ -69,6 +69,13 @@ def confirm_problem_message(outcome: orders.ConfirmOutcome) -> str:
                 else " Tell me what you need and I'll make a new quote."
             )
             return f"Quote {quote.number} {reason}, so it can't be confirmed.{suffix}"
+        case orders.QuoteExpired(quote=quote, valid_for=valid_for):
+            hours = int(valid_for.total_seconds() // 3600)
+            return (
+                f"Quote {quote.number} has expired (quotes are valid for {hours} hours), "
+                "so it can't be confirmed. Tell me what you need and I'll make a new quote "
+                "with today's prices and stock."
+            )
         case orders.OutOfStockAtConfirmation(shortages=shortages):
             parts = "; ".join(
                 f"{s.product_name} ({s.product_ref}): {s.available} left, {s.requested} needed"
@@ -94,6 +101,20 @@ def stock_problem_message(exc: orders.InsufficientStock) -> str:
     )
     return (
         f"Sorry, not enough stock. {parts}. Would you like a smaller quantity or another product?"
+    )
+
+
+def how_to_order_message(open_quote_number: int | None) -> str:
+    """Sent instead of a model answer that claimed an order was confirmed or
+    cancelled: only the customer's own command does that."""
+    if open_quote_number is None:
+        return (
+            "You have no open quote. Tell me the product and quantity you need and I'll quote it."
+        )
+    return (
+        f"Your quote {open_quote_number} is not confirmed yet. To order, write or say "
+        f"“I confirm quote {open_quote_number}.” You can also change the request or reply "
+        "“Cancel.”"
     )
 
 

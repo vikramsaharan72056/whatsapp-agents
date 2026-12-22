@@ -10,6 +10,12 @@
 #   - the patient's name appears in the lab result (see require_name_in_lab_result).
 # Each prescription is sent at most once.
 #
+# Optional, recommended: pin the exact PDF the doctor approved by adding
+#   sha256: <hash>
+# to the entry (`uv run python scripts/prescription_hash.py <pdf>` prints it).
+# If the PDF is later replaced, that prescription is not sent until the hash
+# is updated, i.e. until the doctor approves the new file.
+#
 # The entries below are fictitious samples. Replace them with real ones, and
 # for a live WhatsApp test put your own phone number on one of them.
 

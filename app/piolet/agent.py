@@ -5,7 +5,9 @@ a right answer: matching products, board counts, prices, stock. The model sees
 those results only through tool outputs.
 
 A turn ends when the model calls ``create_quote`` successfully, calls
-``ask_customer``, or answers in plain text. Tool errors are returned to the
+``ask_customer``, or answers in plain text. Plain text never reaches the
+customer if it reads like a quote or claims an order was confirmed or
+cancelled: those come only from code. Tool errors are returned to the
 model so it can correct itself; after ``max_rounds`` the turn ends with a
 request to rephrase.
 """
@@ -26,6 +28,7 @@ from app.common.logging import log_event
 from app.llm.client import ChatModel, ToolCall
 from app.piolet import orders
 from app.piolet.catalogue import search_catalogue, top_matches
+from app.piolet.intents import detect_intent
 from app.piolet.models import Product, Quote
 from app.piolet.pricing import (
     InvalidLineRequest,
@@ -184,7 +187,18 @@ class NotEnoughStock:
     shortage: orders.InsufficientStock
 
 
-AgentOutcome = QuoteReady | AskCustomer | PlainReply | NotEnoughStock | AgentGaveUp
+@dataclass(frozen=True)
+class ClaimedOrderChange:
+    """The model's plain answer said an order was confirmed, reserved or
+    cancelled. Only fixed rules change an order, so the text is dropped and
+    the customer is told, by code, how to confirm the open quote."""
+
+    open_quote_number: int | None
+
+
+AgentOutcome = (
+    QuoteReady | AskCustomer | PlainReply | NotEnoughStock | ClaimedOrderChange | AgentGaveUp
+)
 
 
 class OrderAgent:
@@ -207,7 +221,7 @@ class OrderAgent:
             {"role": "user", "content": message},
         ]
         nudged_about_prices = False
-        hint = quantity_hint(message)
+        hint = conversation_quantity_hint(message, history)
 
         for round_number in range(1, self._max_rounds + 1):
             started = time.monotonic()
@@ -225,6 +239,11 @@ class OrderAgent:
                 text = (turn.content or "").strip()
                 if not text:
                     return AgentGaveUp("empty_answer")
+                # Guardrail: the model cannot confirm or cancel, so it must not
+                # say it did ("Great, your order is confirmed!" with nothing
+                # reserved). Replaced, not retried: there is no right version.
+                if _CLAIMS_ORDER_CHANGE.search(text):
+                    return ClaimedOrderChange(current_quote.number if current_quote else None)
                 # Guardrail: quotes and prices only come from create_quote. A
                 # plain answer that reads like one (seen: a model imitating an
                 # earlier quote with "Total to pay: Calculated for you.") is
@@ -396,6 +415,11 @@ _LOOKS_LIKE_A_QUOTE = re.compile(
     r"(€|\beur\b|\beuros?\b|\btotal\b|\bprice\b|\bquote\b|\bdevis\b|\bprix\b|\bpieces?\b)",
     re.IGNORECASE,
 )
+_CLAIMS_ORDER_CHANGE = re.compile(
+    r"\b(confirmed|reserved|booked|placed|cancell?ed|reservation|"
+    r"confirm[ée]e?s?|r[ée]serv[ée]e?s?|annul[ée]e?s?|enregistr[ée]e?s?)\b",
+    re.IGNORECASE,
+)
 
 QuantityHint = Literal["area", "pieces"] | None
 
@@ -404,10 +428,17 @@ _AREA_UNIT = re.compile(
     r"m[eè]tres?\s+carr[ée]s?)",
     re.IGNORECASE,
 )
+# "one"/"un"/"une" are also pronouns and articles ("the compact one", "une
+# plaque plus petite"), so on their own they are not a quantity.
 _ANY_NUMBER = re.compile(
-    r"\b(\d+([.,]\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"twenty|thirty|forty|fifty|hundred|un|une|deux|trois|quatre|cinq|sept|huit|neuf|dix|"
+    r"\b(\d+([.,]\d+)?|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"twenty|thirty|forty|fifty|hundred|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|"
     r"vingt|trente|cent)\b",
+    re.IGNORECASE,
+)
+# ... unless they count boards: "one standard board", "a single board".
+_ONE_BOARD = re.compile(
+    r"\b(?:one|a single|just one|only one)\s+(?:[\w-]+\s+){0,4}?(?:boards?|sheets?|pieces?)\b",
     re.IGNORECASE,
 )
 
@@ -417,13 +448,26 @@ def quantity_hint(message: str) -> QuantityHint:
 
     "area" when they mention square metres, "pieces" when they give a number
     without an area unit ("five boards"), None when there is no number (the
-    quantity is in an earlier message, e.g. "the compact ones").
+    quantity is in an earlier message, e.g. "the compact one").
     """
     if _AREA_UNIT.search(message):
         return "area"
-    if _ANY_NUMBER.search(message):
+    if _ANY_NUMBER.search(message) or _ONE_BOARD.search(message):
         return "pieces"
     return None
+
+
+def conversation_quantity_hint(message: str, history: list[dict[str, str]]) -> QuantityHint:
+    """The quantity kind for this turn. A reply without a quantity ("the
+    compact one", answering "large-format or compact?") keeps the kind the
+    customer used in their previous message, so "7 m²" stays an area."""
+    hint = quantity_hint(message)
+    if hint is not None:
+        return hint
+    previous = next((turn for turn in reversed(history) if turn["role"] == "user"), None)
+    if previous is None or detect_intent(previous["content"]) is not None:
+        return None  # nothing before, or it was "I confirm quote 2": not a quantity
+    return quantity_hint(previous["content"])
 
 
 def _quote_items(raw: Any, hint: QuantityHint) -> list[LineRequest]:

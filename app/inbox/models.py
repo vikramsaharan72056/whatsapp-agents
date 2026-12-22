@@ -5,8 +5,18 @@ so the same message can arrive several times. The unique key turns every
 repeat into a no-op.
 
 ``OutboundMessage.idempotency_key`` is unique for the same reason in the
-other direction: a reply (or a prescription) is sent at most once per key,
-even if processing is retried.
+other direction: one row per reply (or prescription), whatever triggered it.
+
+Outbound life cycle::
+
+    pending --claim--> sending --ok--> sent
+                          |--definite failure--> failed --retry--> pending
+                          '--outcome unknown---> unknown   (never resent automatically)
+
+A row is claimed with a conditional UPDATE (``pending -> sending``), so two
+workers can never send the same row. ``unknown`` covers a timeout after the
+request left and a crash between the API call and recording the result:
+WhatsApp has no idempotency key, so resending could deliver twice.
 """
 
 from __future__ import annotations
@@ -35,8 +45,10 @@ class InboundStatus(StrEnum):
 
 class OutboundStatus(StrEnum):
     PENDING = "pending"
+    SENDING = "sending"
     SENT = "sent"
     FAILED = "failed"
+    UNKNOWN = "unknown"
 
 
 class InboundMessage(Base):
@@ -74,7 +86,9 @@ class OutboundMessage(Base):
     body: Mapped[str | None] = mapped_column(Text)
     document_path: Mapped[str | None] = mapped_column(String(512))
     provider_message_id: Mapped[str | None] = mapped_column(String(128))
-    status: Mapped[str] = mapped_column(String(16), default=OutboundStatus.PENDING)
+    status: Mapped[str] = mapped_column(String(16), default=OutboundStatus.PENDING, index=True)
     error_type: Mapped[str | None] = mapped_column(String(128))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
