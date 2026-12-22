@@ -10,6 +10,7 @@ from app.common.sentry import init_sentry
 from app.config import Settings, WhatsAppTransport, get_settings
 from app.container import Container, build_container
 from app.inbox.models import OutboundMessage
+from app.whatsapp.twilio_webhook import build_twilio_router
 from app.whatsapp.webhook import build_router
 
 
@@ -21,7 +22,12 @@ def create_app(settings: Settings | None = None, container: Container | None = N
 
     app = FastAPI(title="WhatsApp agents", version="0.1.0", docs_url=None, redoc_url=None)
     app.state.container = container
-    app.include_router(build_router(container))
+    if settings.whatsapp_transport is WhatsAppTransport.TWILIO:
+        # Only the Twilio webhook is exposed: the Meta one would accept
+        # requests signed with a secret this deployment does not use.
+        app.include_router(build_twilio_router(container))
+    else:
+        app.include_router(build_router(container))
 
     @app.get("/health")
     def health() -> dict[str, str]:

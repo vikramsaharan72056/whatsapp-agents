@@ -12,8 +12,10 @@ One Python service that answers two WhatsApp business numbers:
   and only to the right person.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2 + Alembic (Postgres in production,
-SQLite locally), WhatsApp Cloud API, any OpenAI-compatible LLM (Ollama with
-`qwen2.5:7b` during development), faster-whisper for voice notes, Cloud Run.
+SQLite locally), WhatsApp through Meta's Cloud API or Twilio (the free
+Twilio Sandbox is enough for the demo), any OpenAI-compatible LLM (Ollama with
+`qwen2.5:7b` during development, or OpenAI with an API key), faster-whisper for
+voice notes, Cloud Run.
 
 ## Where each deliverable is
 
@@ -21,13 +23,13 @@ SQLite locally), WhatsApp Cloud API, any OpenAI-compatible LLM (Ollama with
 |---|---|
 | Exercise 1: PIOLET assistant | [app/piolet/](app/piolet/), catalogue in [config/piolet_catalogue.yaml](config/piolet_catalogue.yaml) |
 | Exercise 2: prescription sender | [app/doctor/](app/doctor/), registry in [config/prescriptions.yaml](config/prescriptions.yaml) |
-| Shared WhatsApp layer (webhook, signature, client) | [app/whatsapp/](app/whatsapp/) |
+| Shared WhatsApp layer (webhook, signature, client) | [app/whatsapp/](app/whatsapp/): Meta in `client.py`/`webhook.py`, Twilio in `twilio.py`/`twilio_webhook.py` |
 | Inbox: deduplication, ordering, send-once | [app/inbox/](app/inbox/) |
 | Terraform for Google Cloud | [infra/main.tf](infra/main.tf) |
 | CI/CD pipeline (GitHub Actions) | [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | Container image | [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
 | Database migrations | [migrations/](migrations/) |
-| Tests (65) | [tests/](tests/) |
+| Tests (76) | [tests/](tests/) |
 | LLM evaluation against the real model | [scripts/eval_agent.py](scripts/eval_agent.py) |
 | WhatsApp simulator, demo reset, lab-result review, Meta setup check | [scripts/](scripts/) |
 
@@ -158,7 +160,13 @@ folder live in a Cloud Storage bucket mounted into the service.
 ## Running it
 
 Prerequisites: [uv](https://docs.astral.sh/uv/), and for the assistant an
-OpenAI-compatible LLM. With Ollama: `ollama pull qwen2.5:7b`.
+OpenAI-compatible LLM:
+
+* **Ollama** (free, local, no key): `ollama pull qwen2.5:7b`. This is the default
+  in `.env.example`.
+* **OpenAI** (API key): in `.env` set `LLM_BASE_URL=https://api.openai.com/v1`,
+  `LLM_MODEL=gpt-4o-mini` and `LLM_API_KEY=sk-...`. No code change; the agent
+  only uses standard chat completions with tool calls.
 
 ```bash
 uv sync --extra speech           # speech is optional; without it, voice notes get "please type"
@@ -189,7 +197,7 @@ All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
 |---|---|
 | `uv run ruff check .` · `uv run ruff format --check .` | clean |
 | `uv run mypy app` (strict) | no issues, 37 files |
-| `uv run pytest` | 65 passed |
+| `uv run pytest` | 76 passed (11 of them for the Twilio transport) |
 | `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **27/27**: brief scenario, brief as voice notes, paraphrase, French, pieces vs m², ambiguity then clarification, stock limit, change then cancel |
 | `scripts/simulate.py` against the running server: PIOLET scenario as text and as voice notes | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!" |
 | `scripts/simulate.py --doctor`: right patient, same result again, someone else's result, unknown number | prescription sent once · "already sent" · held · held |
@@ -214,6 +222,10 @@ Windows text-to-speech.
 
 ## Steps proposed but not run
 
+* **The Twilio Sandbox from a real phone.** The Twilio transport is covered by
+  11 automated tests (signature checked against Twilio's own library,
+  parsing, the doctor flow end to end, signed document links, the requests
+  sent to Twilio's API), but has not yet been run against a Twilio account.
 * **Exercise 2 on real WhatsApp.** Tested with the simulator, locally and in
   Docker, but not from a phone. It runs on the same WhatsApp layer as
   exercise 1, which was tested on real WhatsApp (above); the steps are below.
@@ -232,7 +244,53 @@ Windows text-to-speech.
   `GCP_DEPLOY_SERVICE_ACCOUNT`. Until `GCP_PROJECT_ID` is set, the deploy job
   is skipped and everything else runs.
 
-### Connecting real WhatsApp numbers
+### Connecting WhatsApp through the free Twilio Sandbox
+
+The quickest way to put both exercises on real WhatsApp: a free Twilio trial
+account, no Meta business account, no business verification, no payment
+method. The Sandbox is a shared Twilio number that each tester joins once.
+
+1. Sign up at [twilio.com/try-twilio](https://www.twilio.com/try-twilio)
+   (free trial; it asks to verify an email and a phone number).
+2. Console › *Messaging › Try it out › Send a WhatsApp message*. From your
+   phone, send the `join <two-words>` code shown there to the Sandbox number
+   (usually +1 415 523 8886). Each tester does this once.
+3. Console home › *Account info*: copy the **Account SID** and **Auth Token**.
+4. Start the server and a tunnel (as for Meta, step 6 below). In `.env`:
+   ```
+   WHATSAPP_TRANSPORT=twilio
+   TWILIO_ACCOUNT_SID=AC...
+   TWILIO_AUTH_TOKEN=...
+   PUBLIC_BASE_URL=https://<tunnel>
+   PIOLET_PHONE_NUMBER_ID=+14155238886   # the Sandbox number; or DOCTOR_PHONE_NUMBER_ID
+   DOCTOR_PHONE_NUMBER_ID=
+   ```
+   `uv run python scripts/check_whatsapp.py` checks the credentials and
+   prints the webhook URL.
+5. *Messaging › Try it out › Send a WhatsApp message › Sandbox settings*:
+   **When a message comes in** = `https://<tunnel>/twilio/webhook`, method
+   **POST**. Save.
+6. Message the Sandbox number from the phone that joined.
+
+How it differs from Meta, and what the code does about it
+([app/whatsapp/twilio.py](app/whatsapp/twilio.py)):
+
+| Twilio | Handling |
+|---|---|
+| Webhook is form-encoded, signed with `X-Twilio-Signature` (HMAC-SHA1 over the public URL and the sorted parameters) | Checked against `PUBLIC_BASE_URL`, because behind a tunnel the server sees another URL. Unsigned or wrongly signed requests get 401. The signature code is checked against Twilio's own library in the tests. |
+| Senders are `whatsapp:+33…` | Reduced to digits, the Meta format, so the doctor registry works with either transport |
+| Media is fetched from Twilio's API with the account credentials | Only Twilio media IDs are accepted, so the credentials are never sent to another host |
+| Twilio downloads outgoing documents from a public URL instead of taking an upload | Each prescription gets a link signed by the service that expires after 15 minutes; the app serves nothing else |
+| Twilio retries a webhook that did not answer in time | Same `MessageSid`, so the inbox's unique key makes the retry a no-op, as with Meta |
+
+With the Twilio transport, only `/twilio/webhook` is exposed; the Meta
+webhook is not mounted. Sandbox limits: testers must join first, sessions
+end after 72 hours without a message (send `join` again), and trial accounts
+have a daily message cap. For production, a Twilio WhatsApp sender (a
+registered business number) uses the same code with that number in
+`PIOLET_PHONE_NUMBER_ID`.
+
+### Connecting real WhatsApp numbers (Meta Cloud API)
 
 These are the steps that were followed for the real-WhatsApp test above
 (Meta dashboard as of December 2026; Meta renames these pages often).
