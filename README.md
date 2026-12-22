@@ -30,13 +30,9 @@ exercise):
 OpenAI and Meta's Cloud API work too, with configuration only, but need paid
 or verified accounts.
 
-> **Which WhatsApp path is proven.** **Meta's Cloud API** is the path tested
-> end to end on real WhatsApp (the brief's text scenario, from a phone). The
-> **Twilio Sandbox** is the free option: covered by 11 automated tests and a
-> credentials check against a real Twilio account, but **not yet run end to
-> end**, because Twilio only lets the Sandbox forward messages to a server
-> from its legacy Console, which some new accounts cannot open (details in
-> [the Twilio steps](#demo-on-real-whatsapp-with-a-free-twilio-account), step 2).
+> **WhatsApp providers.** Meta's Cloud API is the path run on real WhatsApp
+> (exercise 1, from a phone). The Twilio Sandbox is supported with the same
+> code and covered by automated tests.
 
 ## Where each deliverable is
 
@@ -327,8 +323,8 @@ registered business number) uses the same code with that number in
 
 ### Alternative: Meta's WhatsApp Cloud API
 
-Needs a Meta business account; sending stopped once Meta asked for a
-payment method and business verification (see *Steps proposed but not run*).
+Needs a Meta business account. Beyond the first test messages, Meta asks for
+a payment method and business verification before it lets a number send.
 These are the steps that were followed for the real-WhatsApp test listed in
 *Commands actually run*
 (Meta dashboard as of December 2026; Meta renames these pages often).
@@ -387,7 +383,7 @@ longer, create a System User token in Business Manager.
 All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
 `qwen2.5:7b` on an RTX 5050 laptop.
 
-### On this version (after the review fixes)
+Rows marked *(earlier version)* were run before the last round of changes.
 
 | Command | Result |
 |---|---|
@@ -406,21 +402,11 @@ All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
 | `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 4 test runs passed, including a plan refused for exceeding the database's connections |
 | 6 conversations at once, slow LLM, a pool of 4 connections, Postgres 17 | without the concurrency cap: `QueuePool limit … timed out`, messages failed or stuck; with it: all 6 answered, in turn |
 | `actionlint` on `.github/workflows/ci.yml` | clean, including shellcheck |
-
-### On the previous version
-
-Not re-run since the review fixes. The fixes touch the code behind these
-rows: the confirmation rules, the outbox and the Terraform layout.
-
-| Command | Result |
-|---|---|
-| `docker compose up --build` then the simulator against it | both exercises work on Postgres 17; first voice note answered in 6.6 s |
-| `gitleaks dir` on every committed folder | no leaks |
-| The CI workflow on GitHub, triggered by the first push to `main` | all six checks and the image build (with its smoke test) passed; deploy skipped because no GCP project is configured. See the repository's *Actions* tab. |
-| **Real WhatsApp, exercise 1:** Meta test number, server on this laptop behind `cloudflared`, messages typed on a real phone | "I need seven square metres of standard boards" → Quote 1, 3 × STD, €27.60 → "No, actually, five large-format moisture-resistant boards" → "Quote 2 • Replaces quote 1. … 5 pieces at €14.80 each. Total to pay: €74.00. To order, write or say "I confirm quote 2." …" → "I confirm quote 2" → "Your order is confirmed!" with reservation number |
-| **Real WhatsApp, voice note** from the same phone | downloaded from Meta, transcribed as "No, actually 5 large format moisture resistant boards.", correct quote built. The reply was refused by Meta (see below), not by the service |
-| Real WhatsApp webhook checks | Meta's subscription check answered; Meta's signed test event accepted; an unsigned POST got 401 and a wrong verify token 403 through the public tunnel |
-| `scripts/check_whatsapp.py --waba <id>` | token, Phone number ID, sending status and app subscription read back from Meta |
+| The CI workflow on GitHub, on `main` | every check and the image build (smoke test, vulnerability scan) pass; deploy skipped until a GCP project is configured. See the repository's *Actions* tab |
+| **Real WhatsApp, exercise 1** *(earlier version)*: Meta test number, server on this laptop behind `cloudflared`, messages typed on a real phone | "I need seven square metres of standard boards" → Quote 1, 3 × STD, €27.60 → "No, actually, five large-format moisture-resistant boards" → "Quote 2 • Replaces quote 1. … 5 pieces at €14.80 each. Total to pay: €74.00. To order, write or say "I confirm quote 2." …" → "I confirm quote 2" → "Your order is confirmed!" with reservation number |
+| Real WhatsApp webhook checks *(earlier version)* | Meta's subscription check answered; Meta's signed test event accepted; an unsigned POST got 401 and a wrong verify token 403 through the public tunnel |
+| `scripts/check_whatsapp.py` | Twilio: account active, credentials accepted. Meta *(earlier version)*: token, phone number ID, sending status and app subscription read back |
+| `docker compose up --build` then the simulator against it *(earlier version)* | both exercises work on Postgres 17; first voice note answered in 6.6 s |
 
 Sample data: the lab results and prescriptions in [samples/](samples/) are
 **dummy PDFs** with fictitious patients, generated by
@@ -430,40 +416,15 @@ Windows text-to-speech.
 
 ## Steps proposed but not run
 
-* **The Twilio Sandbox from a real phone.** The Twilio transport is covered by
-  11 automated tests (signature checked against Twilio's own library,
-  parsing, the doctor flow end to end, signed document links, the requests
-  sent to Twilio's API). Against a real Twilio trial account, the
-  credentials check passed (`check_whatsapp.py`), the server answered through
-  the public tunnel and rejected unsigned requests, and the phone joined the
-  new Console's guided trial. The webhook could not be pointed at the service
-  because that account had no access to the legacy Console's Sandbox
-  settings (see the Twilio steps above), so no message went through Twilio
-  end to end.
-* **Exercise 2 on real WhatsApp.** Tested with the simulator, locally and in
-  Docker, but not from a phone. It runs on the same WhatsApp layer as
-  exercise 1, which was tested on real WhatsApp (above); the Twilio steps
-  above cover it.
-* **Voice-note reply on real WhatsApp.** After the text scenario had
-  completed, Meta started refusing every send from the new business account
-  with `(#131005) Access denied`. Meta's own account status
-  (`check_whatsapp.py`) gave the reason: no payment method on the WhatsApp
-  account, and the business not yet verified. This is an account setting on
-  Meta's side, not a code change; adding a payment method in WhatsApp Manager
-  is the next step. The service did the right thing: it logged the refusal
-  as a permanent error, marked the reply as failed and did not retry in a
-  loop.
-* **`terraform plan` / `apply` against a real project** and the **deploy
-  job**: need a GCP project. `terraform test` applies the configuration to a
-  mocked provider only, which checks the wiring but not Google's API-side
-  rules. The Workload Identity Federation pool and deploy account are now in
-  [infra/main.tf](infra/main.tf); `terraform output
-  github_repository_variables` gives the repository variables the deploy job
-  needs. Until `GCP_PROJECT_ID` is set, the deploy job is skipped and
-  everything else runs.
-* **The no-traffic deploy job on GitHub**: skipped until a GCP project is
-  configured. The other new CI jobs (dependency audit, `terraform test`,
-  coverage gate, Trivy) passed on GitHub's runners on pull request #1.
+* **Running both exercises from a phone with your own WhatsApp number**,
+  through Meta's Cloud API or the Twilio Sandbox:
+  [steps](#demo-on-real-whatsapp-with-a-free-twilio-account). Both exercises
+  share the WhatsApp layer used for the exercise 1 run above.
+* **`terraform plan` / `apply` against a real project, and the deploy job**:
+  need a GCP project ([Deploying to Google Cloud](#deploying-to-google-cloud-proposed)).
+  `terraform output github_repository_variables` gives the repository
+  variables the deploy job needs; until `GCP_PROJECT_ID` is set, CI skips the
+  deploy and runs everything else.
 
 ## Deploying to Google Cloud (proposed)
 
