@@ -1,0 +1,38 @@
+# Same registry as prescriptions.yaml, with the folder layout used inside the
+# container (docker-compose.yml mounts the PDFs at /practice/prescriptions).
+
+# The doctor's prescription registry (exercise 2).
+#
+# Edit this file to change who receives which prescription; put the PDFs in
+# the folder named by `prescriptions_dir` (relative to this file). Changes
+# apply to the next incoming message: no code change, no restart.
+#
+# A prescription is sent only when:
+#   - `approved: true`,
+#   - the lab result comes from `patient_phone` (international format), and
+#   - the patient's name appears in the lab result (see require_name_in_lab_result).
+# Each prescription is sent at most once.
+#
+# The entries below are fictitious samples. Replace them with real ones, and
+# for a live WhatsApp test put your own phone number on one of them.
+
+doctor_name: Dr. Claire Moreau
+prescriptions_dir: ./prescriptions
+
+# When a lab result has no readable text (a scanned image), the name cannot be
+# checked: true = hold it for the practice (safe default), false = send anyway
+# when the phone number has exactly one approved prescription.
+require_name_in_lab_result: true
+
+prescriptions:
+  - id: RX-2026-0001
+    patient_name: Jean Dupont
+    patient_phone: "+33 6 12 34 56 78"
+    file: rx-jean-dupont.pdf
+    approved: true
+
+  - id: RX-2026-0002
+    patient_name: Marie Martin
+    patient_phone: "+33 6 98 76 54 32"
+    file: rx-marie-martin.pdf
+    approved: true

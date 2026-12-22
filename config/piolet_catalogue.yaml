@@ -1,0 +1,25 @@
+# PIOLET starting catalogue. Loaded into the database on first start
+# (existing products are left alone, so stock changes are not overwritten).
+# `keywords` feed the catalogue search; French terms are included because
+# PIOLET's customers write in French as well as English.
+products:
+  - ref: STD
+    name: Standard board
+    area_per_board_m2: "3"
+    unit_price_eur: "9.20"
+    stock: 40
+    keywords: [standard, normal, regular, plasterboard, drywall, plaque, plaques, ba13]
+
+  - ref: HYD
+    name: Large-format moisture-resistant board
+    area_per_board_m2: "3"
+    unit_price_eur: "14.80"
+    stock: 12
+    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, large, large-format, big, grand, "grand format"]
+
+  - ref: MINI
+    name: Compact moisture-resistant board
+    area_per_board_m2: "1.5"
+    unit_price_eur: "8.90"
+    stock: 20
+    keywords: [moisture, moisture-resistant, water-resistant, waterproof, green, hydrofuge, compact, small, mini, petit, "petit format"]

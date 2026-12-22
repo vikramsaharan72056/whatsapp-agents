@@ -1,0 +1,59 @@
+# Local production-like run: the app image against Postgres, with migrations
+# applied by a one-off service first (as the Cloud Run job does when deployed).
+#
+#   docker compose up --build
+#
+# The LLM is the Ollama running on the host machine. WhatsApp settings come
+# from .env (console transport unless you set WHATSAPP_TRANSPORT=meta).
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: agents
+      POSTGRES_PASSWORD: agents-local-only
+      POSTGRES_DB: whatsapp_agents
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agents -d whatsapp_agents"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    env_file: .env
+    environment: &app-env
+      DATABASE_URL: postgresql+psycopg://agents:agents-local-only@db:5432/whatsapp_agents
+      LLM_BASE_URL: http://host.docker.internal:11434/v1
+      PRESCRIPTIONS_FILE: /practice/prescriptions.yaml
+      LAB_RESULTS_DIR: /practice-data/lab_results
+      # Console transport only: where scripts/simulate.py drops "downloaded" media.
+      CONSOLE_MEDIA_DIR: /sim-media
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    build: .
+    env_file: .env
+    environment: *app-env
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # The practice's registry and prescriptions: edit on the host, no rebuild.
+      - ./config/prescriptions.docker.yaml:/practice/prescriptions.yaml:ro
+      - ./samples/prescriptions:/practice/prescriptions:ro
+      - practice-data:/practice-data
+      - ./data/media:/sim-media:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
+  practice-data:

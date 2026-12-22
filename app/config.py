@@ -1,0 +1,110 @@
+"""Runtime configuration.
+
+Every setting is read from the environment (or `.env`) and validated once at
+startup, so a missing or malformed value stops the process before it serves a
+request instead of failing on the first customer message.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class WhatsAppTransport(StrEnum):
+    """Where outbound messages go.
+
+    `meta` calls the WhatsApp Cloud API. `console` records messages in the
+    database and the log only; it is for local runs and the simulator.
+    """
+
+    META = "meta"
+    CONSOLE = "console"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_env: str = "local"
+    log_level: str = "INFO"
+    database_url: str = "sqlite:///./data/app.db"
+
+    # --- WhatsApp Cloud API -------------------------------------------------
+    whatsapp_transport: WhatsAppTransport = WhatsAppTransport.CONSOLE
+    whatsapp_api_base_url: str = "https://graph.facebook.com"
+    whatsapp_api_version: str = "v21.0"
+    whatsapp_access_token: SecretStr = SecretStr("")
+    whatsapp_app_secret: SecretStr = SecretStr("")
+    whatsapp_verify_token: SecretStr = SecretStr("")
+    # The business number each assistant answers on. Meta identifies the
+    # receiving number by its phone_number_id, so routing keys on that.
+    piolet_phone_number_id: str = ""
+    doctor_phone_number_id: str = ""
+    # Local media folder the console transport reads "downloaded" media from.
+    console_media_dir: Path = Path("./data/media")
+
+    # --- LLM (any OpenAI-compatible endpoint: Ollama, vLLM, OpenAI, ...) -----
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_model: str = "qwen2.5:7b"
+    llm_api_key: SecretStr = SecretStr("ollama")
+    llm_timeout_seconds: float = 60.0
+    llm_max_tool_rounds: int = Field(default=5, ge=1, le=10)
+
+    # --- Speech to text ------------------------------------------------------
+    speech_model: str = "small"
+    speech_device: str = "auto"
+
+    # --- PIOLET ----------------------------------------------------------------
+    piolet_catalogue_file: Path = Path("./config/piolet_catalogue.yaml")
+
+    # --- Doctor (exercise 2) ---------------------------------------------------------
+    # Which patient gets which approved prescription. Edited by the practice;
+    # re-read on every message, so changes apply without a restart.
+    prescriptions_file: Path = Path("./config/prescriptions.yaml")
+    # Where received lab results are stored for the doctor.
+    lab_results_dir: Path = Path("./data/lab_results")
+    max_lab_result_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+
+    # --- Observability -----------------------------------------------------------
+    sentry_dsn: SecretStr = SecretStr("")
+
+    # --- Build provenance (set by CI) -------------------------------------------
+    git_sha: str = ""
+    build_time: str = ""
+
+    @model_validator(mode="after")
+    def _distinct_business_numbers(self) -> Settings:
+        # Routing keys on the receiving number: one number cannot serve both.
+        if (
+            self.piolet_phone_number_id
+            and self.piolet_phone_number_id == self.doctor_phone_number_id
+        ):
+            raise ValueError("PIOLET_PHONE_NUMBER_ID and DOCTOR_PHONE_NUMBER_ID must differ")
+        return self
+
+    @model_validator(mode="after")
+    def _meta_transport_needs_credentials(self) -> Settings:
+        if self.whatsapp_transport is WhatsAppTransport.META:
+            missing = [
+                name
+                for name, value in (
+                    ("WHATSAPP_ACCESS_TOKEN", self.whatsapp_access_token),
+                    ("WHATSAPP_APP_SECRET", self.whatsapp_app_secret),
+                    ("WHATSAPP_VERIFY_TOKEN", self.whatsapp_verify_token),
+                )
+                if not value.get_secret_value()
+            ]
+            if missing:
+                raise ValueError(f"WHATSAPP_TRANSPORT=meta requires: {', '.join(missing)}")
+            if not (self.piolet_phone_number_id or self.doctor_phone_number_id):
+                raise ValueError("Set PIOLET_PHONE_NUMBER_ID and/or DOCTOR_PHONE_NUMBER_ID")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
