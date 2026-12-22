@@ -225,7 +225,13 @@ Windows text-to-speech.
 * **The Twilio Sandbox from a real phone.** The Twilio transport is covered by
   11 automated tests (signature checked against Twilio's own library,
   parsing, the doctor flow end to end, signed document links, the requests
-  sent to Twilio's API), but has not yet been run against a Twilio account.
+  sent to Twilio's API). Against a real Twilio trial account, the
+  credentials check passed (`check_whatsapp.py`), the server answered through
+  the public tunnel and rejected unsigned requests, and the phone joined the
+  new Console's guided trial. The webhook could not be pointed at the service
+  because that account had no access to the legacy Console's Sandbox
+  settings (see the Twilio steps below), so no message went through Twilio
+  end to end.
 * **Exercise 2 on real WhatsApp.** Tested with the simulator, locally and in
   Docker, but not from a phone. It runs on the same WhatsApp layer as
   exercise 1, which was tested on real WhatsApp (above); the steps are below.
@@ -252,9 +258,19 @@ method. The Sandbox is a shared Twilio number that each tester joins once.
 
 1. Sign up at [twilio.com/try-twilio](https://www.twilio.com/try-twilio)
    (free trial; it asks to verify an email and a phone number).
-2. Console › *Messaging › Try it out › Send a WhatsApp message*. From your
-   phone, send the `join <two-words>` code shown there to the Sandbox number
-   (usually +1 415 523 8886). Each tester does this once.
+2. Open the Sandbox in Twilio's **legacy Console**:
+   [console.twilio.com/us1/develop/sms/try-it-out/whatsapp-learn](https://console.twilio.com/us1/develop/sms/try-it-out/whatsapp-learn),
+   accept the terms and confirm. From your phone, send the `join <two-words>`
+   code shown there to the Sandbox number shown (often +1 415 523 8886).
+   Each tester does this once.
+
+   Twilio's documentation says the Sandbox can only be configured in the
+   legacy Console. The new Console (`1console.twilio.com`) offers trial
+   accounts a guided *Try out WhatsApp* flow instead: it gives a different
+   number (one tried here was +1 737 250 8034) and lets you join, but has no
+   webhook setting, and its replies are Twilio's own auto-reply. An account
+   created in the new Console may not reach the legacy Sandbox page at all;
+   then use a Twilio account that has the legacy Console, or Meta.
 3. Console home › *Account info*: copy the **Account SID** and **Auth Token**.
 4. Start the server and a tunnel (as for Meta, step 6 below). In `.env`:
    ```
@@ -262,12 +278,12 @@ method. The Sandbox is a shared Twilio number that each tester joins once.
    TWILIO_ACCOUNT_SID=AC...
    TWILIO_AUTH_TOKEN=...
    PUBLIC_BASE_URL=https://<tunnel>
-   PIOLET_PHONE_NUMBER_ID=+14155238886   # the Sandbox number; or DOCTOR_PHONE_NUMBER_ID
+   PIOLET_PHONE_NUMBER_ID=+14155238886   # the Sandbox number shown in step 2; or DOCTOR_PHONE_NUMBER_ID
    DOCTOR_PHONE_NUMBER_ID=
    ```
    `uv run python scripts/check_whatsapp.py` checks the credentials and
    prints the webhook URL.
-5. *Messaging › Try it out › Send a WhatsApp message › Sandbox settings*:
+5. Same legacy page, *Sandbox settings › Sandbox configuration*:
    **When a message comes in** = `https://<tunnel>/twilio/webhook`, method
    **POST**. Save.
 6. Message the Sandbox number from the phone that joined.
