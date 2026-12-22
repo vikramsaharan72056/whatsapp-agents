@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     app_env: str = "local"
     log_level: str = "INFO"
     database_url: str = "sqlite:///./data/app.db"
+    # Postgres connections per instance = pool + overflow. A conversation in
+    # progress uses up to 2, so an instance runs (pool + overflow) // 2 - 1
+    # conversations at once and queues the rest. Instances x connections must
+    # stay below the database's max_connections (25 on Cloud SQL db-f1-micro).
+    db_pool_size: int = Field(default=10, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
 
     # --- WhatsApp Cloud API -------------------------------------------------
     whatsapp_transport: WhatsAppTransport = WhatsAppTransport.CONSOLE

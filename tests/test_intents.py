@@ -55,15 +55,50 @@ def test_quantity_hint(text: str, hint: str | None) -> None:
 
 
 @pytest.mark.parametrize(
-    "text", ["Yes", "ok", "OK go ahead", "yes please", "Oui", "oui d'accord", "c'est bon", "👍"]
+    "text",
+    [
+        "Yes",
+        "ok",
+        "OK go ahead",
+        "yes please",
+        "Oui",
+        "oui merci",
+        "oui d'accord",
+        "c'est bon",
+        "👍",
+    ],
 )
 def test_plain_agreement_confirms_only_when_a_quote_awaits(text: str) -> None:
     assert detect_intent(text, awaiting_confirmation=True) == ConfirmIntent(None)
     assert detect_intent(text) is None
 
 
-@pytest.mark.parametrize("text", ["yes but make it 6", "ok and 3 compact ones", "no", "👎"])
-def test_agreement_with_a_change_goes_to_the_agent(text: str) -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Politeness and reactions to a quote are not an order.
+        "thanks",
+        "thank you",
+        "merci",
+        "please",
+        "great",
+        "good",
+        "fine",
+        "super",
+        "parfait",
+        "perfect",
+        "k",
+        "great thanks",
+        "sounds good",
+        "👌",
+        # Agreement with a change is a new request.
+        "yes but make it 6",
+        "ok and 3 compact ones",
+        "no",
+        "👎",
+    ],
+)
+def test_only_clear_agreement_alone_confirms(text: str) -> None:
     assert detect_intent(text, awaiting_confirmation=True) is None
 
 

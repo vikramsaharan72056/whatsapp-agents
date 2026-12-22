@@ -93,3 +93,27 @@ run "piolet_only_has_no_medical_resources" {
     error_message = "no doctor buckets without the doctor assistant"
   }
 }
+
+run "connection_budget_is_enforced" {
+  command = plan
+
+  # 2 services x 3 instances x 10 connections = 60 > 25 - 5 on db-f1-micro.
+  variables {
+    max_instances = 3
+  }
+  expect_failures = [google_cloud_run_v2_service.app]
+}
+
+run "a_bigger_database_allows_more_instances" {
+  command = apply # mocked provider: nothing is created
+
+  variables {
+    max_instances      = 3
+    db_tier            = "db-custom-1-3840"
+    db_max_connections = 100
+  }
+  assert {
+    condition     = google_sql_database_instance.main.settings[0].tier == "db-custom-1-3840"
+    error_message = "the tier must follow db_tier"
+  }
+}

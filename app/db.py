@@ -24,7 +24,7 @@ def as_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-def build_engine(database_url: str) -> Engine:
+def build_engine(database_url: str, *, pool_size: int = 10, max_overflow: int = 10) -> Engine:
     if database_url.startswith("sqlite"):
         db_path = database_url.removeprefix("sqlite:///")
         if db_path and db_path != ":memory:":
@@ -39,12 +39,21 @@ def build_engine(database_url: str) -> Engine:
             cursor.close()
 
         return engine
-    return create_engine(database_url, pool_pre_ping=True)
+    # A busy conversation holds up to two connections: its sender lock (held
+    # while the LLM thinks) and a short unit of work. Inbox caps concurrent
+    # conversations to fit this pool (see Inbox.max_concurrent_for).
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+    )
 
 
 class Database:
-    def __init__(self, database_url: str) -> None:
-        self.engine = build_engine(database_url)
+    def __init__(self, database_url: str, *, pool_size: int = 10, max_overflow: int = 10) -> None:
+        self.engine = build_engine(database_url, pool_size=pool_size, max_overflow=max_overflow)
+        self.max_connections = pool_size + max_overflow
         self._sessions = sessionmaker(self.engine, expire_on_commit=False)
 
     @contextmanager

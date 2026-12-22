@@ -2,8 +2,8 @@
 
 Confirming and cancelling are not left to the LLM: a misread here would place
 or drop an order. The rules cover typed text and voice transcripts
-("I confirm quote two."), in English and French, and plain agreement ("yes",
-"ok", "oui", 👍) when the customer has just been shown a quote. Anything else
+("I confirm quote two."), in English and French, and clear agreement ("yes",
+"ok", "oui", 👍; not "thanks") when the customer has just been shown a quote. Anything else
 goes to the agent, which cannot confirm or cancel.
 """
 
@@ -55,13 +55,19 @@ _NEGATION_WINDOW = 3
 # Plain agreement ("yes", "ok go ahead", "oui d'accord", 👍). It confirms only
 # when the last thing the customer was shown is a quote to confirm; anywhere
 # else "yes" is just an answer and goes to the agent.
-_AFFIRM = re.compile(
-    r"(?:\s*\b(?:yes|yeah|yep|yup|ok|okay|k|sure|go ahead|go for it|do it|deal|agreed|"
-    r"sounds good|that s fine|fine|perfect|great|good|please|thanks|thank you|"
-    r"oui|ouais|d accord|ok d accord|c est bon|vas y|allez y|parfait|super|"
-    r"merci|s il vous plait|svp|stp)\b)+\s*"
+#
+# Only clear agreement counts. Politeness and reactions ("thanks", "merci",
+# "great", "perfect") are not an order: a customer thanking us for a quote has
+# not confirmed it. They are allowed next to an agreement word ("yes please",
+# "oui merci"), never on their own.
+_AGREE = (
+    r"yes|yeah|yep|yup|ok|okay|sure|go ahead|go for it|do it|deal|agreed|"
+    r"oui|ouais|d accord|c est bon|vas y|allez y"
 )
-_AFFIRM_EMOJI = frozenset("👍👌✅")
+_POLITE = r"please|thanks|thank you|merci|s il vous plait|svp|stp"
+_AGREEMENT_ONLY = re.compile(rf"(?:\s*\b(?:{_AGREE}|{_POLITE})\b)+\s*")
+_HAS_AGREEMENT = re.compile(rf"\b(?:{_AGREE})\b")
+_AFFIRM_EMOJI = frozenset("👍")
 _EMOJI_NOISE = frozenset("🏻🏼🏽🏾🏿\ufe0f !.")
 
 # Longer messages are requests, not commands ("cancel that and send me ...").
@@ -106,7 +112,10 @@ def is_affirmation(text: str) -> bool:
     if stripped and all(ch in _AFFIRM_EMOJI or ch in _EMOJI_NOISE for ch in stripped):
         return any(ch in _AFFIRM_EMOJI for ch in stripped)
     normalized = normalize(text)
-    return bool(normalized) and _AFFIRM.fullmatch(normalized) is not None
+    return (
+        _AGREEMENT_ONLY.fullmatch(normalized) is not None
+        and _HAS_AGREEMENT.search(normalized) is not None
+    )
 
 
 def detect_intent(text: str, *, awaiting_confirmation: bool = False) -> Intent | None:

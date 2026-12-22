@@ -30,6 +30,14 @@ exercise):
 OpenAI and Meta's Cloud API work too, with configuration only, but need paid
 or verified accounts.
 
+> **Which WhatsApp path is proven.** **Meta's Cloud API** is the path tested
+> end to end on real WhatsApp (the brief's text scenario, from a phone). The
+> **Twilio Sandbox** is the free option: covered by 11 automated tests and a
+> credentials check against a real Twilio account, but **not yet run end to
+> end**, because Twilio only lets the Sandbox forward messages to a server
+> from its legacy Console, which some new accounts cannot open (details in
+> [the Twilio steps](#demo-on-real-whatsapp-with-a-free-twilio-account), step 2).
+
 ## Where each deliverable is
 
 | Deliverable | Location |
@@ -42,7 +50,7 @@ or verified accounts.
 | CI/CD pipeline (GitHub Actions) | [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | Container image | [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml) |
 | Database migrations | [migrations/](migrations/) |
-| Tests (119) | [tests/](tests/), Terraform tests in [infra/tests/](infra/tests/) |
+| Tests (140) | [tests/](tests/), Terraform tests in [infra/tests/](infra/tests/) |
 | LLM evaluation against the real model | [scripts/eval_agent.py](scripts/eval_agent.py) |
 | WhatsApp simulator, demo reset, lab-result review, Meta setup check, recovery sweep, prescription hash | [scripts/](scripts/) |
 
@@ -116,7 +124,9 @@ right answer:
   voice transcripts such as "quote two") are matched by fixed rules
   ([app/piolet/intents.py](app/piolet/intents.py)). Placing or dropping an
   order is never left to a model's interpretation. A plain "yes", "ok",
-  "oui d'accord" or 👍 confirms too, but only when the last message the
+  "oui d'accord" or 👍 (with or without "please"/"merci") confirms too; "thanks",
+  "merci", "great" or "perfect" alone do not, since thanking for a quote is
+  not ordering. It only counts when the last message the
   customer received was the quote asking to confirm; after a question such as
   "large-format or compact?", "yes" is just an answer. A negation stops a
   command only when it governs it: "don't confirm" does nothing, "No, cancel
@@ -383,17 +393,18 @@ All run on Windows 11 with Python 3.12, Docker 29, Terraform 1.17 and Ollama
 |---|---|
 | `uv run ruff check .` · `uv run ruff format --check .` | clean |
 | `uv run mypy app` (strict) | no issues, 39 files |
-| `uv run pytest --cov=app` | 119 passed, 90% coverage |
-| The delivery, conversation, PIOLET, doctor and order tests on **Postgres 17** (SQLite fixtures swapped for a Postgres URL) | 52 passed |
+| `uv run pytest --cov=app` | 140 passed, 89.5% coverage |
+| The delivery, conversation, PIOLET, doctor and order tests on **Postgres 17** (SQLite fixtures swapped for a Postgres URL) | 58 passed |
 | Two `SenderLocks` on separate engines against Postgres 17 (two instances) | same sender: second try-lock refused, blocking waiter runs only after release; other sender: not blocked |
 | `alembic upgrade head` · `check` · `downgrade base` · `upgrade head`, on SQLite and on Postgres 17 | applied (0001 → 0002), no drift, reversible |
-| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **36/36**: the 9 earlier cases, plus "the compact one" after an area (5 boards, €44.50), a plain "Yes" confirming, "a large quantity of standard boards" |
+| `uv run python scripts/eval_agent.py --runs 3` (real LLM, real speech-to-text) | **39/39**: the 9 earlier cases, plus "the compact one" after an area (5 boards, €44.50), a plain "Yes" confirming, "thanks" after a quote confirming nothing, "a large quantity of standard boards" |
 | `scripts/simulate.py` against the running server (console transport): brief scenario; "5 standard boards" then "Yes" | €27.60 → "Quote 2 • Replaces quote 1 … €74.00" → "Your order is confirmed!"; "Yes" → "Your order is confirmed!" |
 | `scripts/simulate.py --doctor`: right patient, same result again, someone else's result, unknown number | prescription sent once · "already sent" · held · held |
 | `docker build .` then the CI smoke test (`docker run` + `GET /health`, recovery sweep on) | 200, no errors from the sweep |
 | Trivy on the image (`--severity HIGH,CRITICAL --ignore-unfixed`) | nothing found |
 | `pip-audit` on the exported locked runtime dependencies | no known vulnerabilities |
-| `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 2 test runs passed |
+| `terraform fmt -check` · `validate` · `terraform test` (mocked provider) | valid; 4 test runs passed, including a plan refused for exceeding the database's connections |
+| 6 conversations at once, slow LLM, a pool of 4 connections, Postgres 17 | without the concurrency cap: `QueuePool limit … timed out`, messages failed or stuck; with it: all 6 answered, in turn |
 | `actionlint` on `.github/workflows/ci.yml` | clean, including shellcheck |
 
 ### On the previous version
@@ -461,8 +472,12 @@ services**, `whatsapp-agents-piolet` and `whatsapp-agents-doctor`, so the
 sales bot (which calls an LLM) and the medical-data service share no
 identity, secret, database or bucket. Per assistant:
 * a Cloud Run service with its own service account, 1 to `max_instances`
-  instances (3 by default; per-sender ordering is a Postgres lock, so more
-  than one instance is safe);
+  instances (1 by default). Per-sender ordering is a Postgres lock, so more
+  instances are safe; the limit is database connections: every instance
+  may open `db_connections_per_instance` (10), and Terraform refuses a plan
+  where services x instances x that exceeds the tier's `max_connections`
+  (25 on the demo `db-f1-micro`) minus 5. Raise `db_tier` and
+  `db_max_connections` to allow more instances;
 * Secret Manager secrets that only that account can read (the doctor's
   service gets no LLM key);
 * its own database on a shared Cloud SQL Postgres instance, reached through
@@ -538,6 +553,16 @@ Every third-party action is pinned to a commit SHA.
 * A newer push to a branch cancels the older run; runs on `main` queue instead.
 
 ## Known limits and next steps
+
+* **Concurrent conversations per instance.** A conversation in progress holds
+  up to two database connections on Postgres: its sender lock, held while the
+  LLM thinks, and a short unit of work. Each instance therefore runs
+  `(DB_POOL_SIZE + DB_MAX_OVERFLOW - 2) / 2` conversations at once (9 with
+  the defaults of 10 + 10; 4 with the 10 connections set on Cloud Run) and
+  queues the rest, so a burst slows replies instead of failing them. More
+  throughput means more instances and a bigger database tier. A lock that
+  does not hold a connection (a lease row with an expiry) would remove the
+  first of the two connections.
 
 * **Settings are edited by whoever runs the service, not by the doctor.**
   The prescriptions are a YAML file plus PDFs in a bucket, and the doctor's

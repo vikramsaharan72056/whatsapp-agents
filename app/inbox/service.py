@@ -136,6 +136,18 @@ class Inbox:
         self._locks = SenderLocks(db.engine)
         self._stale_after = stale_after
         self._max_attempts = max_attempts
+        # Each conversation in progress can hold two pooled connections (its
+        # sender lock and a unit of work). Capping concurrency to fit the pool
+        # makes extra messages wait their turn here, instead of timing out on
+        # the pool and failing.
+        self.max_concurrent = self.max_concurrent_for(db.max_connections)
+        self._slots = threading.BoundedSemaphore(self.max_concurrent)
+
+    @staticmethod
+    def max_concurrent_for(pool_connections: int) -> int:
+        """Conversations one instance runs at once: two connections each, and
+        two kept free for the webhook and health checks."""
+        return max(1, (pool_connections - 2) // 2)
 
     # -- step 1 ----------------------------------------------------------------------
 
@@ -195,22 +207,28 @@ class Inbox:
     # -- steps 2-4 -------------------------------------------------------------------
 
     def process(self, inbound_id: int, *, blocking: bool = True) -> bool:
-        """Process one message under its sender's lock. Returns False when
-        ``blocking`` is False and the sender is busy (the caller tries later)."""
+        """Process one message under its sender's lock, within the instance's
+        concurrency cap. Returns False when ``blocking`` is False and the sender
+        or every slot is busy (the caller tries later)."""
         with self._db.session() as session:
             inbound = session.get(InboundMessage, inbound_id)
             if inbound is None or inbound.status not in _OPEN_INBOUND:
                 return True
             phone = inbound.from_phone
 
-        with self._locks.hold(phone, blocking=blocking) as held:
-            if not held:
-                return False
-            try:
-                self._process_locked(inbound_id)
-            except Exception as exc:  # noqa: BLE001 - background task boundary: report, never lose
-                self._fail(inbound_id, exc)
-        return True
+        if not self._slots.acquire(blocking=blocking):
+            return False
+        try:
+            with self._locks.hold(phone, blocking=blocking) as held:
+                if not held:
+                    return False
+                try:
+                    self._process_locked(inbound_id)
+                except Exception as exc:  # noqa: BLE001 - background task boundary: report, never lose
+                    self._fail(inbound_id, exc)
+            return True
+        finally:
+            self._slots.release()
 
     def _process_locked(self, inbound_id: int) -> None:
         with self._db.session() as session:
